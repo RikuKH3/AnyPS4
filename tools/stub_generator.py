@@ -17,6 +17,7 @@ import argparse
 import collections
 import hashlib
 import json
+import os
 import re
 import struct
 import sys
@@ -489,7 +490,8 @@ STUB_IMPLEMENTATIONS: dict[str, tuple[str, str, str]] = {
     "sceNpTrophyGetTrophyUnlockState": ("std::int32_t", "std::int32_t, std::int32_t, std::uint8_t* flags, std::uint32_t* count", "if (flags != nullptr) std::memset(flags, 0, 16); if (count != nullptr) *count = 0; return 0;"),
     "sceNpTrophyUnlockTrophy": ("std::int32_t", "std::int32_t, std::int32_t, std::int32_t, std::int32_t* platinumId", "if (platinumId != nullptr) *platinumId = -1; return 0;"),
     "sceSystemServiceParamGetInt": ("std::int32_t", "std::int32_t paramId, std::int32_t* value", "if (value == nullptr) return static_cast<std::int32_t>(0x80A10003); switch (paramId) { case 1: { const char* configured = std::getenv(\"ORBIS_SYSTEM_PARAM_LANGUAGE\"); const int language = configured != nullptr && configured[0] != '\\0' ? std::atoi(configured) : 1; *value = language >= 0 && language <= 29 ? language : 1; break; } case 2: *value = 2; break; case 3: *value = 0; break; case 4: *value = -360; break; case 5: *value = 0; break; case 6: *value = 0; break; case 7: *value = 0; break; case 1000: { const char* assigned = std::getenv(\"ORBIS_SYSTEM_PARAM_ENTER_BUTTON_ASSIGN\"); *value = assigned != nullptr && assigned[0] == '0' ? 0 : 1; break; } default: *value = 0; break; } return 0;"),
-    "sceAppContentAppParamGetInt": ("std::int32_t", "std::uint32_t paramId, std::int32_t* value", "if (value == nullptr) return static_cast<std::int32_t>(0x80D90002); *value = paramId == 0 ? 3 : (paramId >= 1 && paramId <= 4 ? OrbisUserDefinedParam(static_cast<std::int32_t>(paramId)) : 0); return 0;"),
+    #"sceAppContentAppParamGetInt": ("std::int32_t", "std::uint32_t paramId, std::int32_t* value", "if (value == nullptr) return static_cast<std::int32_t>(0x80D90002); *value = paramId == 0 ? 3 : (paramId >= 1 && paramId <= 4 ? OrbisUserDefinedParam(static_cast<std::int32_t>(paramId)) : 0); return 0;"),
+    "sceAppContentAppParamGetInt": ("std::int32_t", "std::uint32_t paramId, std::int32_t* value", "if (value == nullptr) return static_cast<std::int32_t>(0x80D90002); if (paramId == 1) { const char* assigned = std::getenv(\"ORBIS_SYSTEM_PARAM_ENTER_BUTTON_ASSIGN\"); *value = assigned != nullptr && assigned[0] != '\\0' ? std::atoi(assigned) : 1; return 0; } *value = paramId == 0 ? 3 : (paramId >= 2 && paramId <= 4 ? OrbisUserDefinedParam(static_cast<std::int32_t>(paramId)) : 0); return 0;"),
     "sceAppContentGetAddcontInfoList": ("std::int32_t", "std::uint32_t, void*, std::uint32_t, std::uint32_t* hitNum", "if (hitNum != nullptr) *hitNum = 0; return 0;"),
     "scePlayGoGetLocus": ("std::int32_t", "std::int32_t, const std::uint16_t*, std::uint32_t count, std::int8_t* loci",
                           "if (loci == nullptr) return static_cast<std::int32_t>(0x80B20002); for (std::uint32_t k = 0; k < count; ++k) loci[k] = 3; return 0;"),
@@ -566,11 +568,11 @@ STUB_EXTERNAL: dict[str, str] = {
 
 EXTERNAL_LINK_LIBRARIES: dict[str, list[str]] = {
     "libSceVideoOut": ["user32", "gdi32"],
-    "libSceAudioOut": ["winmm"],
+    "libSceAudioOut": ["winmm", "ole32"],
     "libScePad": ["user32", "xinput9_1_0"],
 }
 
-IMPLEMENTATION_DIR = Path(__file__).resolve().parent / "orbis_impl"
+IMPLEMENTATION_DIR = Path(os.path.abspath(__file__)).parent / "orbis_impl"
 
 STUB_RETURNS: dict[str, str] = {
     "sceSystemServiceReceiveEvent": "0x80A10004",
@@ -607,8 +609,22 @@ COMMON_HEADER = """#ifndef CORE_LIBS_ORBIS_COMMON_ORBISHLE_HPP
 #define CORE_LIBS_ORBIS_COMMON_ORBISHLE_HPP
 
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
 
 #define ORBIS_SYSV_ABI __attribute__((sysv_abi))
+
+// ORBIS_LOG=off (or 0) silences the library's own log lines. The launcher sets it when Diagnostics is off.
+inline bool OrbisLogEnabled() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("ORBIS_LOG");
+        return value == nullptr || (std::strcmp(value, "off") != 0 && std::strcmp(value, "0") != 0);
+    }();
+    return enabled;
+}
+
+#define ORBIS_LOG_STDERR(...) do { if (OrbisLogEnabled()) { std::fprintf(stderr, __VA_ARGS__); std::fflush(stderr); } } while (0)
 
 extern "C" void OrbisHleTrace(const char* module, const char* function, const char* nid, std::uint64_t calls, const void* site);
 extern "C" std::int32_t OrbisUserDefinedParam(std::int32_t index);
@@ -656,7 +672,7 @@ bool traceEveryCall() {
 }
 
 extern "C" void OrbisHleTrace(const char* module, const char* function, const char* nid, const std::uint64_t calls, const void* site) {
-    if (calls != 1 && !traceEveryCall()) return;
+    if (!OrbisLogEnabled() || (calls != 1 && !traceEveryCall())) return;
     const auto image = reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr));
     const auto address = reinterpret_cast<std::uintptr_t>(site);
     const long long offset = image != 0 && address > image ? static_cast<long long>(address - image - 0x10000) : -1;
@@ -911,7 +927,11 @@ def main() -> int:
     parser.add_argument("--real", default="libc.prx,libkernel.prx", help="comma-separated modules built from core/libs/prx (empty for stubs only)")
     parser.add_argument("--vendored", action="append", default=[], metavar="FILE=DIR[:MODULE]",
                         help="module built from a vendored source tree with PS4_SYSV_ABI functions, e.g. libSceGnmDriver_padebug.prx=3rdparty/shadps4-gnm:libSceGnmDriver")
-    parser.add_argument("--out", type=Path, default=Path(__file__).resolve().parent.parent / "core" / "libs" / "orbis")
+    parser.add_argument("--skip-library", action="append", default=[], metavar="FILE",
+                        help="do not generate FILE: a guest module converted by the relinker provides it")
+    parser.add_argument("--alias-library", action="append", default=[], metavar="FILE=TARGET",
+                        help="move the imports of FILE into TARGET and leave FILE empty (libSceLibcInternal.prx=libc.prx: the relinker already serves it from libc.prx)")
+    parser.add_argument("--out", type=Path, default=Path(os.path.abspath(__file__)).parent.parent / "core" / "libs" / "orbis")
     args = parser.parse_args()
 
     if args.eboot and len(args.eboot) != len(args.registry):
@@ -922,11 +942,28 @@ def main() -> int:
     registry = [entry for title_registry, _ in titles for entry in title_registry]
     eboot = titles[0][1]
     names = ShadPs4Names(args.shadps4)
-    libs_root = args.out.resolve().parent
+    libs_root = Path(os.path.abspath(args.out)).parent
     real_names = [name for name in args.real.split(",") if name]
     real: dict[str, ProsperoLibrary] = {}
 
     files, modules, unresolved = collect(titles)
+    for spec in args.alias_library:
+        source, _, target = spec.partition("=")
+        if not source or not target:
+            raise SystemExit("--alias-library expects FILE=TARGET: " + spec)
+        if source in modules:
+            merged = modules.setdefault(target, collections.OrderedDict())
+            if target not in files:
+                files.append(target)
+            for nid, record in modules[source].items():
+                known = merged.setdefault(nid, record)
+                if known is not record:
+                    known["symbols"] += [symbol for symbol in record["symbols"] if symbol not in known["symbols"]]
+            modules[source] = collections.OrderedDict()
+    for file_name in args.skip_library:
+        modules.pop(file_name, None)
+        if file_name in files:
+            files.remove(file_name)
     for file_name in files:
         if file_name in real_names:
             stem = file_name[:file_name.rfind(".")]

@@ -1,4 +1,5 @@
 #include <relinker/guest/GuestImage.hpp>
+#include <relinker/analysis/CodeExtent.hpp>
 #include <elfpatcher/general/GuestModuleWriter.hpp>
 #include <codegen/IAmd64OnlyConverter.hpp>
 #include <io/FileReader.hpp>
@@ -52,7 +53,8 @@ std::string ModuleStem(std::string name, const bool windows) {
 
 }
 
-std::vector<GuestArtifact> GuestModuleBuilder::Build(const std::filesystem::path& inputPath, const std::filesystem::path& outputPath, Domain::SysVDynamicSection& dynamic, const bool windows, const bool macos, const bool toIntel, const bool toRosetta, ISyscallScanner& syscallScanner, const bool lazyBinding, const std::string& runPath, const std::set<std::string>& excludedModules, const std::filesystem::path& sceModulePath, const std::vector<std::string>& moduleDirectories) const {
+std::vector<GuestArtifact> GuestModuleBuilder::Build(const std::filesystem::path& inputPath, const std::filesystem::path& outputPath, Domain::SysVDynamicSection& dynamic, const bool windows, const bool macos, const bool toIntel, const bool toRosetta, ISyscallScanner& syscallScanner, const bool lazyBinding, const std::string& runPath, const std::set<std::string>& excludedModules, const std::filesystem::path& sceModulePath, const std::vector<std::string>& moduleDirectories, const std::string& guestDirectory) const {
+    if (!guestDirectory.empty() && !windows) throw Domain::RelinkerException("--guest-dir needs --windows");
     const auto root = std::filesystem::absolute(sceModulePath).lexically_normal();
     if (!std::filesystem::exists(root)) throw Domain::RelinkerException("Guest module parent directory does not exist: " + Io::Utf8Path(root));
     if (!std::filesystem::is_directory(root)) throw Domain::RelinkerException("Guest module parent path is not a directory: " + Io::Utf8Path(root));
@@ -341,16 +343,26 @@ std::vector<GuestArtifact> GuestModuleBuilder::Build(const std::filesystem::path
             image.Trampolines = std::move(converted.Trampolines);
             image.Bytes = std::move(converted.Bytes);
         }
+        // Retail modules keep their constant tables in the executable segment after the last function, and jump tables
+        // inside the functions: scan only what the unwind data says is code, as the executable input does.
+        CodeLayout layout;
+        constexpr std::uint32_t gnuEhFrame = 0x6474e550;
+        if (std::any_of(image.Headers.begin(), image.Headers.end(), [](const auto& header) { return header.Type == gnuEhFrame; }))
+            layout = AnalyzeCodeLayout(image.Bytes, image.Headers, 0, 0);
         for (const auto& header : codeHeaders) {
-            const std::vector<std::uint8_t> code(image.Bytes.begin() + header.Offset, image.Bytes.begin() + header.Offset + header.FileSize);
-            for (const auto offset : syscallScanner.ScanCodeSectionForSyscalls(code, header.MappedAddress, header.FileSize)) {
+            auto scanSize = header.FileSize;
+            for (const auto& trimmed : layout.Headers)
+                if (trimmed.Type == 1 && (trimmed.Flags & 1) != 0 && trimmed.MappedAddress == header.MappedAddress && trimmed.FileSize < scanSize) scanSize = trimmed.FileSize;
+            const std::vector<std::uint8_t> code(image.Bytes.begin() + header.Offset, image.Bytes.begin() + header.Offset + scanSize);
+            for (const auto offset : syscallScanner.ScanCodeSectionForSyscalls(code, header.MappedAddress, scanSize, SkipRangesWithin(layout.DataRanges, header.MappedAddress, scanSize))) {
                 if (offset > code.size() || code.size() - offset < 2u)
                     throw Domain::RelinkerException("Syscall trap patch exceeds guest executable segment", header.MappedAddress + offset);
                 image.Bytes[header.Offset + offset] = 0x0F;
                 image.Bytes[header.Offset + offset + 1] = 0x0B;
             }
         }
-        const auto relativeDirectory = "app0/" + image.SourcePath.parent_path().lexically_relative(root).generic_string();
+        // --guest-dir keeps the converted modules in one directory beside the output instead of mirroring the game folder under app0.
+        const auto relativeDirectory = !guestDirectory.empty() ? guestDirectory : "app0/" + image.SourcePath.parent_path().lexically_relative(root).generic_string();
         const auto destination = outputDirectory / relativeDirectory;
         const auto target = destination / image.OutputName;
         if (target.lexically_normal() == std::filesystem::absolute(outputPath).lexically_normal()) throw Domain::RelinkerException("Guest output collides with the executable output");

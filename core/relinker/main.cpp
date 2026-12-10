@@ -113,7 +113,7 @@ int Run(const int argc, char* argv[]) {
 
         std::vector<Relinker::GuestArtifact> guestArtifacts;
         if (!args.skipSceModule) {
-            guestArtifacts = Relinker::GuestModuleBuilder().Build(Io::NativePath(args.inputPath), Io::NativePath(absPath), result.DynamicSection, args.toWindows, args.toMacos, args.toIntel, args.toRosetta, *syscallScanner, args.lazyBinding, args.runPath, args.excludedSceModules, Io::NativePath(args.sceModulePath), args.moduleDirectories);
+            guestArtifacts = Relinker::GuestModuleBuilder().Build(Io::NativePath(args.inputPath), Io::NativePath(absPath), result.DynamicSection, args.toWindows, args.toMacos, args.toIntel, args.toRosetta, *syscallScanner, args.lazyBinding, args.runPath, args.excludedSceModules, Io::NativePath(args.sceModulePath), args.moduleDirectories, args.guestDirectory);
         }
 
         const Elfpatcher::Linux::LinuxDesktopEntryWriter desktopEntryWriter;
@@ -184,7 +184,8 @@ int Run(const int argc, char* argv[]) {
                   << Io::Utf8Path(Io::NativePath(absPath).filename()) << "\n"
                   << "libs/\n    *.prx\napp0/\n    <game resources>\n";
         for (const auto& artifact : guestArtifacts) {
-            std::string relative = Io::Utf8Path(artifact.Path.lexically_relative(Io::NativePath(absPath).parent_path() / "app0"));
+            const auto layoutRoot = Io::NativePath(absPath).parent_path() / (args.guestDirectory.empty() ? "app0" : "");
+            std::string relative = Io::Utf8Path(artifact.Path.lexically_relative(layoutRoot));
             std::replace(relative.begin(), relative.end(), '\\', '/');
             std::cout << "    " << relative << '\n';
         }

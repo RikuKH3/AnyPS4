@@ -1,5 +1,6 @@
 #include <relinker/guest/GuestImage.hpp>
 #include <relinker/parsing/ElfReader.hpp>
+#include <relinker/parsing/OrbisInput.hpp>
 #include <io/BufferUtils.hpp>
 #include <algorithm>
 #include <bit>
@@ -101,6 +102,9 @@ GuestImage GuestImageReader::Read(const std::filesystem::path& path, std::vector
     const auto type = Io::ReadU16(bytes, 16);
     if (type != 3 && type != 0xfe18) fail("ELF is not a shared module");
     if (Io::ReadU16(bytes, 52) != 64 || Io::ReadU16(bytes, 54) != 56 || Io::ReadU16(bytes, 56) == 0) fail("Invalid ELF program header table");
+    // Retail modules keep their GOT and init tables in a separate read-only PT_SCE_RELRO segment that the loader fills in
+    // and then protects, so it has to be a writable load segment here, as it is for the executable input.
+    PromoteStandaloneRelro(bytes);
     range(Io::ReadU64(bytes, 32), static_cast<std::uint64_t>(Io::ReadU16(bytes, 56)) * 56);
     GuestImage image;
     image.SourcePath = path;
@@ -112,10 +116,13 @@ GuestImage GuestImageReader::Read(const std::filesystem::path& path, std::vector
     std::map<std::uint64_t, std::uint64_t> loads;
     constexpr std::uint32_t sceComment = 0x6fffff00;
     constexpr std::uint32_t sceLibVersion = 0x6fffff01;
-    for (const auto& header : image.Headers) {
+    for (auto& header : image.Headers) {
         if (header.Type == sceComment || header.Type == sceLibVersion) continue;
         range(header.Offset, header.FileSize);
         if (header.Type == 1) {
+            // The console's load segments carry extra flag bits above the permissions (0x01000000 and up in the
+            // retail modules); only read, write and execute mean anything here.
+            header.Flags &= 7u;
             if (header.FileSize > header.MemorySize || header.MemorySize > std::numeric_limits<std::uint64_t>::max() - header.MappedAddress || (header.Flags & ~7u) != 0) fail("Invalid load segment");
             if (header.Alignment > 1 && (!std::has_single_bit(header.Alignment) || header.Offset % header.Alignment != header.MappedAddress % header.Alignment)) fail("Invalid load segment alignment");
             const auto next = loads.lower_bound(header.MappedAddress);
@@ -224,7 +231,10 @@ GuestImage GuestImageReader::Read(const std::filesystem::path& path, std::vector
             image.Symbols.push_back({{}, 0, 0, 0, 0, 0});
             continue;
         }
-        if (offset != 0 && ((info >> 4) > 2 || (visibility & ~3u) != 0 || ((info & 15) != 0 && (info & 15) != 1 && (info & 15) != 2 && (info & 15) != 6))) fail("Unsupported symbol attributes: " + name);
+        // Retail PS4 modules start their dynamic symbol table with a second, nameless local STT_SECTION entry; nothing
+        // references it, but it has to stay so that the relocation symbol indices keep their meaning.
+        const bool sectionPlaceholder = info == 3 && name.empty() && visibility == 0 && section == 0 && value == 0 && size == 0;
+        if (offset != 0 && !sectionPlaceholder && ((info >> 4) > 2 || (visibility & ~3u) != 0 || ((info & 15) != 0 && (info & 15) != 1 && (info & 15) != 2 && (info & 15) != 6))) fail("Unsupported symbol attributes: " + name);
         if (section != 0 && (info >> 4) != 0 && visibility != 1 && visibility != 2) {
             const auto [found, inserted] = exports.emplace(name, image.Symbols.size());
             if (name.empty() || (!inserted && (!windows || !IdenticalOrdinaryFunctionExport(image.Symbols[found->second], symbol)))) fail("Duplicate or empty export after stripping #: " + name);
@@ -264,8 +274,16 @@ GuestImage GuestImageReader::Read(const std::filesystem::path& path, std::vector
         const auto offset = table(addressTag, sceAddressTag, size);
         output.assign(bytes.begin() + offset, bytes.begin() + offset + size);
         for (std::uint64_t index = 0; index < size; index += 24) {
-            const auto info = Io::ReadU64(output, index + 8);
+            auto info = Io::ReadU64(output, index + 8);
             const auto relocation = static_cast<std::uint32_t>(info);
+            // A TLS relocation against the nameless section placeholder means this module's own TLS block, as symbol 0 does.
+            if ((relocation == 16 || relocation == 17 || relocation == 18) && (info >> 32) != 0 && (info >> 32) < image.Symbols.size()) {
+                const auto& placeholder = image.Symbols[info >> 32];
+                if (placeholder.Info == 3 && placeholder.Name.empty() && placeholder.Section == 0) {
+                    info = relocation;
+                    Io::WriteU64(output, index + 8, info);
+                }
+            }
             if ((info >> 32) >= image.Symbols.size() || (plt && relocation != 7) || (relocation != 1 && relocation != 6 && relocation != 7 && relocation != 8 && relocation != 16 && relocation != 17 && relocation != 18)) fail("Unsupported relocation or symbol index");
             const auto target = Io::ReadU64(output, index);
             const auto addend = Io::ReadU64(output, index + 16);
@@ -328,7 +346,14 @@ GuestImage GuestImageReader::Read(const std::filesystem::path& path, std::vector
     };
     readLifecycleArray(25, 27, image.InitArray);
     readLifecycleArray(26, 28, image.FiniArray);
-    if (tags.contains(33) && tags.at(33) != 0 && image.Init == 0) fail("Guest PREINIT_ARRAY has no module initializer");
+    if (tags.contains(33) && tags.at(33) != 0 && image.Init == 0) {
+        // The retail libc starts itself from DT_PREINIT_ARRAY and has no DT_INIT. The Windows guest startup has no
+        // preinit stage, so those functions run first among the init array ones.
+        if (!windows) fail("Guest PREINIT_ARRAY has no module initializer");
+        std::vector<std::uint64_t> preinit;
+        readLifecycleArray(32, 33, preinit);
+        image.InitArray.insert(image.InitArray.begin(), preinit.begin(), preinit.end());
+    }
     image.Bytes = std::move(bytes);
     return image;
 }

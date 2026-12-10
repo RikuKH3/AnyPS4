@@ -1,17 +1,24 @@
+// libSceAudioOut over SDL3.
+//
+// The port bookkeeping follows the console's libSceAudioOut (handles, validation order, error codes, what a port state
+// reports); the output goes to SDL3.dll, which is loaded at run time: next to the executable, or next to this library.
+// Every mixed port owns an SDL audio stream on the default playback device and a thread that converts the guest buffer,
+// paces the output and queues it. A 7.1 buffer is folded down to a stereo or a 5.1 device with the console's
+// coefficients. Without SDL3.dll the ports still run, paced, and are silent.
 #include <common/OrbisHle.hpp>
 #include <windows.h>
-#include <mmsystem.h>
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
-#include <cmath>
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <filesystem>
+#include <memory>
 #include <mutex>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -19,679 +26,669 @@
 
 namespace {
 
-using u8 = std::uint8_t;
-using u16 = std::uint16_t;
-using u32 = std::uint32_t;
-using u64 = std::uint64_t;
 using s16 = std::int16_t;
 using s32 = std::int32_t;
+using s64 = std::int64_t;
 
+using u8  = std::uint8_t;
+using u32 = std::uint32_t;
+using u64 = std::uint64_t;
+
+// ---- error codes -------------------------------------------------------------------------------------------------
 constexpr s32 kErrorNotOpened = static_cast<s32>(0x80260001);
 constexpr s32 kErrorBusy = static_cast<s32>(0x80260002);
 constexpr s32 kErrorInvalidPort = static_cast<s32>(0x80260003);
 constexpr s32 kErrorInvalidPointer = static_cast<s32>(0x80260004);
+constexpr s32 kErrorPortFull = static_cast<s32>(0x80260005);
 constexpr s32 kErrorInvalidSize = static_cast<s32>(0x80260006);
 constexpr s32 kErrorInvalidFormat = static_cast<s32>(0x80260007);
 constexpr s32 kErrorInvalidSampleFreq = static_cast<s32>(0x80260008);
-constexpr s32 kErrorPortFull = static_cast<s32>(0x8026000A);
-constexpr s32 kPortTypeMain = 0;
-constexpr s32 kPortTypeBgm = 1;
-constexpr s32 kPortTypePadSpk = 4;
-constexpr std::size_t kMaxPorts = 16;
-constexpr u32 kMixFrequency = 48000;
-constexpr u32 kMixFrames = 960;
-constexpr std::size_t kRingBuffers = 12;
-constexpr u32 kQueueAheadChunks = 8;
-constexpr u32 kStarvedChunks = 1;
-constexpr float kFrontGain = 0.5f;
-constexpr float kCenterGain = 0.70710678f;
-constexpr float kLfeGain = 0.15f;
-constexpr float kBackNearGain = 0.25f;
-constexpr float kBackFarGain = 0.15f;
-constexpr float kSideNearGain = 0.27f;
-constexpr float kSideFarGain = 0.12f;
+constexpr s32 kErrorInvalidPortType = static_cast<s32>(0x8026000a);
+constexpr s32 kErrorAlreadyInit = static_cast<s32>(0x8026000e);
+constexpr s32 kErrorNotInit = static_cast<s32>(0x8026000f);
+constexpr s32 kErrorInvalidMixLevel = static_cast<s32>(0x80260014);
 
-struct OutputParam {
-    s32 handle;
-    u32 reserved;
-    void* data;
-};
+// ---- handles and port types --------------------------------------------------------------------------------------
+// A handle is 0x20000000 | type << 16 | port index; there are 26 port records.
+constexpr u32 kHandleTag = 0x20000000;
+constexpr u32 kHandleTagMask = 0x3f000000;
+constexpr u32 kMaxPortIndex = 0x19;
+constexpr u32 kPortSlots = kMaxPortIndex + 1;
+constexpr u32 kMaxOutputs = 0x19;  // ports in one sceAudioOutOutputs call
 
-struct PortState {
-    u16 output;
-    u8 channel;
-    u8 reserved8;
-    s16 volume;
-    u16 rerouteCounter;
-    u64 flag;
-    u64 reserved64[2];
-};
+constexpr u32 kTypeMain = 0;
+constexpr u32 kTypeBgm = 1;
+constexpr u32 kTypeVoice = 2;
+constexpr u32 kTypePersonal = 3;
+constexpr u32 kTypePadSpk = 4;
+constexpr u32 kTypeAux = 0xe;
+constexpr u32 kTypeSpecial = 0x7d;
+constexpr u32 kTypeAudio3d = 0x7e;
+constexpr u32 kTypeSpecialAux = 0x7f;
 
-struct Port {
-    bool used = false;
-    s32 type = 0;
-    u32 samples = 0;
-    u32 freq = 0;
-    u32 format = 0;
-    u32 sourceChannels = 0;
-    bool isFloat = false;
-    bool standardOrder = false;
-    bool mixed = false;
-    std::vector<float> queue;
-    double resamplePosition = 0.0;
-    std::array<s32, 8> volume{};
-    std::chrono::steady_clock::time_point virtualClock{};
-    u64 outputs = 0;
-    u64 underruns = 0;
-    u64 waits = 0;
-    u64 paced = 0;
-    u64 resyncs = 0;
-    float peak = 0.0f;
-    std::chrono::steady_clock::time_point lastReport{};
-    std::chrono::steady_clock::time_point nextSlot{};
-    bool slotValid = false;
-    FILE* dump = nullptr;
-    u64 dumpFrames = 0;
-};
+constexpr u32 kSampleRate = 48000;
+constexpr s32 kMixLevelPadSpkDefault = 0x2d6a;  // 0 dB of the pad speaker mix level
+constexpr s32 kMixLevelPadSpkMax = 0x8000;
+constexpr s32 kVolumeMax = 0x8000;
 
-struct Mixer {
-    HWAVEOUT device = nullptr;
-    HANDLE event = nullptr;
-    std::array<WAVEHDR, kRingBuffers> headers{};
-    std::array<std::vector<s16>, kRingBuffers> buffers{};
-    std::size_t next = 0;
-    bool running = false;
-    bool failed = false;
-    u64 blocks = 0;
-    u64 clipped = 0;
-    float peak = 0.0f;
-    FILE* dump = nullptr;
-    u64 dumpFrames = 0;
-};
-
-struct Dump {
-    const char* directory = std::getenv("ORBIS_AUDIO_DUMP");
-    double startSeconds = std::getenv("ORBIS_AUDIO_DUMP_START") != nullptr ? std::atof(std::getenv("ORBIS_AUDIO_DUMP_START")) : 0.0;
-    double lengthSeconds = std::getenv("ORBIS_AUDIO_DUMP_SECONDS") != nullptr ? std::atof(std::getenv("ORBIS_AUDIO_DUMP_SECONDS")) : 20.0;
-    std::chrono::steady_clock::time_point firstOutput{};
-    bool Active() const {
-        if (directory == nullptr || firstOutput.time_since_epoch().count() == 0) return false;
-        const double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - firstOutput).count();
-        return elapsed >= startSeconds;
-    }
-};
-
-struct FlightRing {
-    std::vector<u8> bytes;
-    std::size_t head = 0;
-    std::size_t filled = 0;
-    u32 freq = 0;
-    u32 channels = 0;
-    bool isFloat = false;
-    s32 handle = 0;
-
-    void Append(const void* data, std::size_t size) {
-        if (bytes.empty()) return;
-        const u8* source = static_cast<const u8*>(data);
-        if (size >= bytes.size()) {
-            source += size - bytes.size();
-            size = bytes.size();
-        }
-        const std::size_t first = std::min(size, bytes.size() - head);
-        std::memcpy(bytes.data() + head, source, first);
-        std::memcpy(bytes.data(), source + first, size - first);
-        head = (head + size) % bytes.size();
-        filled = std::min(filled + size, bytes.size());
-    }
-
-    std::vector<u8> Linear() const {
-        std::vector<u8> out(filled);
-        const std::size_t start = (head + bytes.size() - filled) % bytes.size();
-        const std::size_t first = std::min(filled, bytes.size() - start);
-        std::memcpy(out.data(), bytes.data() + start, first);
-        std::memcpy(out.data() + first, bytes.data(), filled - first);
-        return out;
-    }
-};
-
-struct Flight {
-    bool enabled = std::getenv("ORBIS_AUDIO_RING") == nullptr || std::atoi(std::getenv("ORBIS_AUDIO_RING")) != 0;
-    double seconds = std::getenv("ORBIS_AUDIO_RING_SECONDS") != nullptr ? std::atof(std::getenv("ORBIS_AUDIO_RING_SECONDS")) : 30.0;
-    u32 portMask = 1u << 2;
-    std::array<FlightRing, kMaxPorts + 1> ports{};
-    FlightRing mix;
-    std::chrono::steady_clock::time_point nextCheck{};
-    bool primed = false;
-    long long handledStamp = -1;
-
-    Flight() {
-        if (const char* list = std::getenv("ORBIS_AUDIO_RING_PORTS")) {
-            portMask = 0;
-            for (const char* cursor = list; *cursor != 0;) {
-                char* end = nullptr;
-                const long handle = std::strtol(cursor, &end, 10);
-                if (end == cursor) break;
-                if (handle >= 1 && handle <= static_cast<long>(kMaxPorts)) portMask |= 1u << handle;
-                cursor = *end == ',' ? end + 1 : end;
-            }
-        }
-    }
-};
-
-struct State {
-    std::mutex lock;
-    std::condition_variable drained;
-    std::array<Port, kMaxPorts> ports{};
-    Mixer mixer;
-    Dump dump;
-    Flight flight;
-};
-
-void WriteWavHeader(FILE* file, u32 freq, u32 channels, bool isFloat, u64 dataBytes) {
-    const u16 tag = isFloat ? 3 : 1;
-    const u16 bits = isFloat ? 32 : 16;
-    const u32 byteRate = freq * channels * (bits / 8u);
-    const u16 align = static_cast<u16>(channels * (bits / 8u));
-    u8 h[44];
-    auto w32 = [&](int o, u32 v) { std::memcpy(h + o, &v, 4); };
-    auto w16 = [&](int o, u16 v) { std::memcpy(h + o, &v, 2); };
-    std::memcpy(h, "RIFF", 4);
-    w32(4, static_cast<u32>(36 + dataBytes));
-    std::memcpy(h + 8, "WAVEfmt ", 8);
-    w32(16, 16);
-    w16(20, tag);
-    w16(22, static_cast<u16>(channels));
-    w32(24, freq);
-    w32(28, byteRate);
-    w16(32, align);
-    w16(34, bits);
-    std::memcpy(h + 36, "data", 4);
-    w32(40, static_cast<u32>(dataBytes));
-    std::fseek(file, 0, SEEK_SET);
-    std::fwrite(h, 1, sizeof h, file);
+u32 MakeHandle(u32 type, u32 index) {
+    return (type << 16) | index | kHandleTag;
 }
 
-FILE* OpenDump(const Dump& dump, const char* name, u32 freq, u32 channels, bool isFloat) {
-    char path[512];
-    std::snprintf(path, sizeof path, "%s/%s", dump.directory, name);
-    FILE* file = std::fopen(path, "wb");
-    char text[600];
-    std::snprintf(text, sizeof text, "%s %s (%u Hz, %u ch, %s)",
-                  file != nullptr ? "dumping to" : "cannot open", path, freq, channels,
-                  isFloat ? "float32" : "int16");
-    std::fprintf(stderr, "[AudioOut] %s\n", text);
-    std::fflush(stderr);
-    if (file != nullptr) {
-        WriteWavHeader(file, freq, channels, isFloat, 0);
-    }
-    return file;
+bool SplitHandle(u32 handle, u32& type, u32& index) {
+    if ((handle & kHandleTagMask) != kHandleTag) return false;
+    index = handle & 0xff;
+    if (index > kMaxPortIndex) return false;
+    type = (handle >> 16) & 0xff;
+    return true;
 }
 
-void DumpPortChunk(State& state, Port& port, s32 handle, const void* data) {
-    if (!state.dump.Active()) return;
-    const u64 cap = static_cast<u64>(state.dump.lengthSeconds * port.freq);
-    const u64 sampleBytes = port.isFloat ? 4 : 2;
-    if (port.dumpFrames >= cap) {
-        if (port.dump != nullptr) {
-            WriteWavHeader(port.dump, port.freq, port.sourceChannels, port.isFloat,
-                           port.dumpFrames * port.sourceChannels * sampleBytes);
-            std::fclose(port.dump);
-            port.dump = nullptr;
-        }
-        return;
-    }
-    if (port.dump == nullptr) {
-        char name[96];
-        std::snprintf(name, sizeof name, "port%d-type%d-%uch-%s-%uhz.wav", handle, port.type, port.sourceChannels, port.isFloat ? "f32" : "s16", port.freq);
-        port.dump = OpenDump(state.dump, name, port.freq, port.sourceChannels, port.isFloat);
-        if (port.dump == nullptr) {
-            port.dumpFrames = cap;
-            return;
-        }
-    }
-    std::fseek(port.dump, 0, SEEK_END);
-    std::fwrite(data, sampleBytes, static_cast<std::size_t>(port.samples) * port.sourceChannels, port.dump);
-    port.dumpFrames += port.samples;
-    if ((port.dumpFrames / port.samples) % 64 == 0) {
-        WriteWavHeader(port.dump, port.freq, port.sourceChannels, port.isFloat,
-                       port.dumpFrames * port.sourceChannels * sampleBytes);
-    }
-}
-
-void DumpMixBlock(State& state, const std::vector<s16>& buffer) {
-    Mixer& mixer = state.mixer;
-    if (!state.dump.Active()) return;
-    const u64 cap = static_cast<u64>(state.dump.lengthSeconds * kMixFrequency);
-    if (mixer.dumpFrames >= cap) {
-        if (mixer.dump != nullptr) {
-            WriteWavHeader(mixer.dump, kMixFrequency, 2, false, mixer.dumpFrames * 2 * sizeof(s16));
-            std::fclose(mixer.dump);
-            mixer.dump = nullptr;
-        }
-        return;
-    }
-    if (mixer.dump == nullptr) {
-        mixer.dump = OpenDump(state.dump, "mix-2ch-s16-48000hz.wav", kMixFrequency, 2, false);
-        if (mixer.dump == nullptr) {
-            mixer.dumpFrames = cap;
-            return;
-        }
-    }
-    std::fseek(mixer.dump, 0, SEEK_END);
-    std::fwrite(buffer.data(), sizeof(s16), buffer.size(), mixer.dump);
-    mixer.dumpFrames += kMixFrames;
-    if ((mixer.dumpFrames / kMixFrames) % 64 == 0) {
-        WriteWavHeader(mixer.dump, kMixFrequency, 2, false, mixer.dumpFrames * 2 * sizeof(s16));
-    }
-}
-
-void RecordPortChunk(State& state, const Port& port, s32 handle, const void* data) {
-    Flight& flight = state.flight;
-    if (!flight.enabled || handle < 1 || handle > static_cast<s32>(kMaxPorts) || !(flight.portMask & (1u << handle))) return;
-    FlightRing& ring = flight.ports[static_cast<std::size_t>(handle)];
-    const std::size_t sampleBytes = port.isFloat ? 4 : 2;
-    if (ring.bytes.empty()) {
-        ring.freq = port.freq;
-        ring.channels = port.sourceChannels;
-        ring.isFloat = port.isFloat;
-        ring.handle = handle;
-        ring.bytes.assign(static_cast<std::size_t>(flight.seconds * port.freq) * port.sourceChannels * sampleBytes, 0);
-    }
-    ring.Append(data, static_cast<std::size_t>(port.samples) * port.sourceChannels * sampleBytes);
-}
-
-void RecordMixBlock(State& state, const std::vector<s16>& buffer) {
-    Flight& flight = state.flight;
-    if (!flight.enabled) return;
-    if (flight.mix.bytes.empty()) {
-        flight.mix.freq = kMixFrequency;
-        flight.mix.channels = 2;
-        flight.mix.isFloat = false;
-        flight.mix.bytes.assign(static_cast<std::size_t>(flight.seconds * kMixFrequency) * 2 * sizeof(s16), 0);
-    }
-    flight.mix.Append(buffer.data(), buffer.size() * sizeof(s16));
-}
-
-void WriteFlightRing(const std::filesystem::path& folder, const FlightRing& ring, const std::vector<u8>& data, FILE* levels) {
-    if (data.empty()) return;
-    char file[96];
-    if (ring.handle != 0) {
-        std::snprintf(file, sizeof file, "port%d-%uch-%s-%uhz.wav", ring.handle, ring.channels, ring.isFloat ? "f32" : "s16", ring.freq);
-    } else {
-        std::snprintf(file, sizeof file, "mix-2ch-s16-48000hz.wav");
-    }
-    FILE* out = std::fopen((folder / file).string().c_str(), "wb");
-    if (out == nullptr) return;
-    WriteWavHeader(out, ring.freq, ring.channels, ring.isFloat, data.size());
-    std::fwrite(data.data(), 1, data.size(), out);
-    std::fclose(out);
-    const std::size_t sampleBytes = ring.isFloat ? 4 : 2;
-    const std::size_t frames = data.size() / (sampleBytes * ring.channels);
-    std::fprintf(levels, "== %s: %zu frames = %.2f s\nsec  rms(all)  peak  nonfinite  rms per channel\n", file, frames, static_cast<double>(frames) / ring.freq);
-    for (std::size_t second = 0; second * ring.freq < frames; ++second) {
-        const std::size_t begin = second * ring.freq;
-        const std::size_t end = std::min(frames, begin + ring.freq);
-        std::vector<double> square(ring.channels, 0.0);
-        double peak = 0.0;
-        u64 nonFinite = 0;
-        for (std::size_t frame = begin; frame < end; ++frame) {
-            for (u32 channel = 0; channel < ring.channels; ++channel) {
-                double value;
-                const std::size_t index = frame * ring.channels + channel;
-                if (ring.isFloat) {
-                    float sample;
-                    std::memcpy(&sample, data.data() + index * 4, 4);
-                    if (!std::isfinite(sample)) {
-                        ++nonFinite;
-                        continue;
-                    }
-                    value = sample;
-                } else {
-                    s16 sample;
-                    std::memcpy(&sample, data.data() + index * 2, 2);
-                    value = sample / 32768.0;
-                }
-                square[channel] += value * value;
-                peak = std::max(peak, std::fabs(value));
-            }
-        }
-        double total = 0.0;
-        for (const double channelSquare : square) total += channelSquare;
-        const double count = static_cast<double>(end - begin);
-        std::fprintf(levels, "%3zu  %.4f  %.4f  %llu ", second, std::sqrt(total / (count * ring.channels)), peak, static_cast<unsigned long long>(nonFinite));
-        for (const double channelSquare : square) std::fprintf(levels, " %.4f", std::sqrt(channelSquare / count));
-        std::fprintf(levels, "\n");
-    }
-    std::fprintf(levels, "\n");
-}
-
-void PollFlightTrigger(State& state) {
-    Flight& flight = state.flight;
-    if (!flight.enabled) return;
-    const auto now = std::chrono::steady_clock::now();
-    if (now < flight.nextCheck) return;
-    flight.nextCheck = now + std::chrono::seconds(1);
-    const char* custom = std::getenv("ORBIS_AUDIO_TRIGGER");
-    std::error_code error;
-    const auto written = std::filesystem::last_write_time(custom != nullptr ? custom : "dump_now.txt", error);
-    const long long stamp = error ? -1 : static_cast<long long>(written.time_since_epoch().count());
-    if (!flight.primed) {
-        flight.primed = true;
-        flight.handledStamp = stamp;
-        return;
-    }
-    if (stamp == -1 || stamp == flight.handledStamp) return;
-    flight.handledStamp = stamp;
-    std::vector<std::pair<FlightRing, std::vector<u8>>> copies;
-    for (const FlightRing& ring : flight.ports) {
-        if (!ring.bytes.empty() && ring.filled != 0) {
-            FlightRing meta;
-            meta.freq = ring.freq;
-            meta.channels = ring.channels;
-            meta.isFloat = ring.isFloat;
-            meta.handle = ring.handle;
-            copies.emplace_back(std::move(meta), ring.Linear());
-        }
-    }
-    if (!flight.mix.bytes.empty() && flight.mix.filled != 0) {
-        FlightRing meta;
-        meta.freq = flight.mix.freq;
-        meta.channels = flight.mix.channels;
-        meta.isFloat = flight.mix.isFloat;
-        meta.handle = 0;
-        copies.emplace_back(std::move(meta), flight.mix.Linear());
-    }
-    const char* rootEnv = std::getenv("ORBIS_AUDIO_FLIGHT_DIR");
-    const std::filesystem::path folder = std::filesystem::path(rootEnv != nullptr ? rootEnv : "anyps4/audio_dumps") / ("flight-" + std::to_string(stamp));
-    std::fprintf(stderr, "[AudioOut] flight recorder triggered: writing %zu rings to %s\n", copies.size(), folder.string().c_str());
-    std::fflush(stderr);
-    std::thread([folder, copies = std::move(copies)]() {
-        std::error_code createError;
-        std::filesystem::create_directories(folder, createError);
-        FILE* levels = std::fopen((folder / "audio_levels.txt").string().c_str(), "wb");
-        if (levels == nullptr) return;
-        for (const auto& [ring, data] : copies) WriteFlightRing(folder, ring, data, levels);
-        std::fclose(levels);
-        std::fprintf(stderr, "[AudioOut] flight recorder: wrote %s\n", folder.string().c_str());
-        std::fflush(stderr);
-    }).detach();
-}
-
-State& Global() {
-    static auto* state = new State();
-    return *state;
-}
-
-void Trace(const char* function, const char* nid) {
-    static std::uint64_t calls = 0;
-    OrbisHleTrace("libSceAudioOut.prx", function, nid, ++calls, __builtin_return_address(0));
-}
-
-void Log(const char* text) {
-    std::fprintf(stderr, "[AudioOut] %s\n", text);
-    std::fflush(stderr);
-}
-
-Port* GetPort(s32 handle) {
-    if (handle < 1 || static_cast<std::size_t>(handle) > kMaxPorts) return nullptr;
-    Port& port = Global().ports[static_cast<std::size_t>(handle - 1)];
-    return port.used ? &port : nullptr;
-}
-
-bool DescribeFormat(u32 format, u32& channels, bool& isFloat, bool& standardOrder) {
-    standardOrder = false;
-    switch (format & 0xFF) {
-    case 0: channels = 1; isFloat = false; return true;
-    case 1: channels = 2; isFloat = false; return true;
-    case 2: channels = 8; isFloat = false; return true;
-    case 3: channels = 1; isFloat = true; return true;
-    case 4: channels = 2; isFloat = true; return true;
-    case 5: channels = 8; isFloat = true; return true;
-    case 6: channels = 8; isFloat = false; standardOrder = true; return true;
-    case 7: channels = 8; isFloat = true; standardOrder = true; return true;
+// Port records per type: main 0-7, bgm 8, voice 9-12, personal 13-16, pad speaker 17-20, aux 22, special 23.
+bool SlotsFor(u32 type, u32& first, u32& count) {
+    switch (type) {
+    case kTypeMain: first = 0; count = 8; return true;
+    case kTypeBgm: first = 8; count = 1; return true;
+    case kTypeVoice: first = 9; count = 4; return true;
+    case kTypePersonal: first = 13; count = 4; return true;
+    case kTypePadSpk: first = 17; count = 4; return true;
+    case kTypeAux: first = 22; count = 1; return true;
+    case kTypeSpecialAux: first = 23; count = 1; return true;
     default: return false;
     }
 }
 
-void MixerThread();
+// The types sceAudioOutGetPortState accepts.
+bool StateTypeKnown(u32 type) {
+    return type <= kTypePadSpk || type == kTypeAux || type == kTypeSpecialAux || type == kTypeSpecial;
+}
 
-void PreciseSleepUntil(std::chrono::steady_clock::time_point slot) {
+// Only these reach the speakers; the pad speaker and the rest are paced sinks.
+bool MixedType(u32 type) {
+    return type == kTypeMain || type == kTypeBgm || type == kTypeVoice || type == kTypePersonal;
+}
+
+// ---- sample formats ------------------------------------------------------------------------------------------------
+struct Format {
+    u32 channels = 0;
+    bool isFloat = false;
+    bool isStd = false;  // the standard 8 channel layout swaps the back and side pairs
+    u32 bytesPerFrame = 0;
+};
+
+bool DecodeFormat(u32 code, Format& format) {
+    switch (code) {
+    case 0: format = {1, false, false, 2}; return true;   // S16 mono
+    case 1: format = {2, false, false, 4}; return true;   // S16 stereo
+    case 2: format = {8, false, false, 16}; return true;  // S16 8ch
+    case 3: format = {1, true, false, 4}; return true;    // float mono
+    case 4: format = {2, true, false, 8}; return true;    // float stereo
+    case 5: format = {8, true, false, 32}; return true;   // float 8ch
+    case 6: format = {8, false, true, 16}; return true;   // S16 8ch std
+    case 7: format = {8, true, true, 32}; return true;    // float 8ch std
+    default: return false;
+    }
+}
+
+// What a port of this type may carry: voice, personal and aux ports are mono or stereo, the pad speaker is mono.
+bool FormatAllowed(u32 type, u32 code) {
+    switch (type) {
+    case kTypeVoice:
+    case kTypePersonal:
+    case kTypeAux: return code == 0 || code == 1 || code == 3 || code == 4;
+    case kTypePadSpk: return code == 0 || code == 3;
+    default: return true;
+    }
+}
+
+// ---- SDL3, loaded at run time -------------------------------------------------------------------------------------
+struct SdlSpec {
+    u32 format;
+    int channels;
+    int freq;
+};
+struct SdlStream;
+
+constexpr u32 kSdlInitAudio = 0x00000010u;
+constexpr u32 kSdlAudioF32 = 0x8120u;  // SDL_AUDIO_F32 (little endian)
+constexpr u32 kSdlDefaultPlayback = 0xFFFFFFFFu;
+
+struct SdlApi {
+    HMODULE module = nullptr;
+    bool (*InitSubSystem)(u32) = nullptr;
+    const char* (*GetError)() = nullptr;
+    SdlStream* (*OpenAudioDeviceStream)(u32, const SdlSpec*, void*, void*) = nullptr;
+    u32 (*GetAudioStreamDevice)(SdlStream*) = nullptr;
+    bool (*GetAudioDeviceFormat)(u32, SdlSpec*, int*) = nullptr;
+    bool (*SetAudioStreamGain)(SdlStream*, float) = nullptr;
+    bool (*SetAudioStreamInputChannelMap)(SdlStream*, const int*, int) = nullptr;  // optional
+    bool (*ResumeAudioStreamDevice)(SdlStream*) = nullptr;
+    bool (*PutAudioStreamData)(SdlStream*, const void*, int) = nullptr;
+    int (*GetAudioStreamQueued)(SdlStream*) = nullptr;
+    bool (*ClearAudioStream)(SdlStream*) = nullptr;
+    void (*DestroyAudioStream)(SdlStream*) = nullptr;
+};
+
+template <typename T>
+bool Bind(HMODULE module, const char* name, T& slot) {
+    slot = reinterpret_cast<T>(reinterpret_cast<void*>(GetProcAddress(module, name)));
+    return slot != nullptr;
+}
+
+HMODULE LoadSdlLibrary() {
+    HMODULE module = LoadLibraryW(L"SDL3.dll");
+    if (module != nullptr) return module;
+    // Next to this library (libs\), when it is not beside the executable.
+    HMODULE self = nullptr;
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                            reinterpret_cast<LPCWSTR>(&LoadSdlLibrary), &self))
+        return nullptr;
+    wchar_t path[MAX_PATH];
+    const DWORD length = GetModuleFileNameW(self, path, MAX_PATH);
+    if (length == 0 || length >= MAX_PATH) return nullptr;
+    std::wstring beside(path, length);
+    const std::size_t slash = beside.find_last_of(L"\\/");
+    if (slash == std::wstring::npos) return nullptr;
+    beside.resize(slash + 1);
+    beside += L"SDL3.dll";
+    return LoadLibraryW(beside.c_str());
+}
+
+bool LoadSdl(SdlApi& api) {
+    HMODULE module = LoadSdlLibrary();
+    if (module == nullptr) return false;
+    api.module = module;
+    const bool required =
+        Bind(module, "SDL_InitSubSystem", api.InitSubSystem) && Bind(module, "SDL_GetError", api.GetError) &&
+        Bind(module, "SDL_OpenAudioDeviceStream", api.OpenAudioDeviceStream) &&
+        Bind(module, "SDL_GetAudioStreamDevice", api.GetAudioStreamDevice) &&
+        Bind(module, "SDL_GetAudioDeviceFormat", api.GetAudioDeviceFormat) &&
+        Bind(module, "SDL_SetAudioStreamGain", api.SetAudioStreamGain) &&
+        Bind(module, "SDL_ResumeAudioStreamDevice", api.ResumeAudioStreamDevice) &&
+        Bind(module, "SDL_PutAudioStreamData", api.PutAudioStreamData) &&
+        Bind(module, "SDL_GetAudioStreamQueued", api.GetAudioStreamQueued) &&
+        Bind(module, "SDL_ClearAudioStream", api.ClearAudioStream) &&
+        Bind(module, "SDL_DestroyAudioStream", api.DestroyAudioStream);
+    Bind(module, "SDL_SetAudioStreamInputChannelMap", api.SetAudioStreamInputChannelMap);
+    return required;
+}
+
+// ---- time ----------------------------------------------------------------------------------------------------------
+u64 NowMicroseconds() {
+    return static_cast<u64>(
+        std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+
+constexpr u64 kVolumeCheckIntervalUs = 50000;
+constexpr u64 kMinSleepThresholdUs = 10;
+constexpr u64 kTimingResyncThresholdUs = 100000;  // resync when more than this behind
+constexpr u32 kQueueMultiplier = 4;               // an SDL queue this many buffers deep is backed up
+constexpr u64 kStatsIntervalUs = 10000000;
+// The output is paced by the SDL queue level: the title may go on only while the queue holds at most one device buffer
+// plus this many guest buffers, so every device callback finds a full buffer of audio waiting.
+constexpr u32 kQueueTargetPeriods = 2;
+constexpr u64 kQueuePollUs = 1000;      // how often the queue level is looked at while waiting
+constexpr u64 kQueueWaitMaxUs = 50000;  // the device did not drain the queue for this long: fall back to the schedule
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
+#endif
+
+// ---- ports ---------------------------------------------------------------------------------------------------------
+enum class Convert { Passthrough, DownmixStereo, Fold51 };
+
+// 7.1 to stereo with the console's coefficients: front 1.0, centre 0.7071, each side and back channel 0.7071, LFE dropped.
+constexpr float kDownmixFront = 1.0f;
+constexpr float kDownmixCenter = 0.7071f;
+constexpr float kDownmixSurround = 0.7071f;
+
+struct Backend {
+    SdlStream* stream = nullptr;
+    Convert convert = Convert::Passthrough;
+    u32 streamChannels = 0;
+    u64 periodUs = 0;
+    u64 nextOutputUs = 0;
+    u64 lastGainCheckUs = 0;
+    float appliedGain = -1.0f;
+    u32 queueThresholdBytes = 0;
+    u32 queueTargetBytes = 0;
+    HANDLE timer = nullptr;  // high resolution waitable timer of the port thread
+    u64 outputs = 0;
+    u64 clears = 0;
+    u64 lastStatsUs = 0;
+    std::vector<float> converted;
+    std::vector<float> floatInput;
+    std::vector<s16> shortInput;
+};
+
+struct Port {
+    // Set once while the port is opened.
+    bool open = false;
+    u32 handle = 0;
+    u32 index = 0;
+    u32 type = 0;
+    s32 userId = 0;
+    u32 length = 0;  // frames per buffer
+    u32 rate = kSampleRate;
+    u32 param = 0;
+    Format format;
+    // Changed by the title.
+    std::array<std::atomic<s32>, 8> volume;
+    std::atomic<s32> padSpkMixLevel{kMixLevelPadSpkDefault};
+    // The buffer handed over by sceAudioOutOutputs and the thread that plays it.
+    std::mutex mutex;
+    std::condition_variable cv;
+    bool ready = false;
+    bool closing = false;
+    std::vector<u8> pending;
+    std::thread thread;
+    Backend backend;
+
+    Port() {
+        for (auto& channel : volume) channel.store(kVolumeMax);
+    }
+};
+
+struct State {
+    std::mutex mutex;  // the port table and the flags below
+    bool initStarted = false;
+    bool initialized = false;
+    SdlApi sdl;
+    bool sdlReady = false;
+    u32 deviceChannels = 2;  // channels of the default playback device
+    std::array<std::shared_ptr<Port>, kPortSlots> ports{};
+    std::atomic<s32> primaryHandle{-1};  // the mixed port whose buffers count as audio cycles for NGS2
+};
+
+State& Global() {
+    static State state;
+    return state;
+}
+
+void Log(const char* text) {
+    ORBIS_LOG_STDERR("[AudioOut] %s\n", text);
+}
+
+void Trace(const char* function, const char* nid) {
+    static std::atomic<unsigned long long> calls{0};
+    OrbisHleTrace("libSceAudioOut.prx", function, nid, ++calls, __builtin_return_address(0));
+}
+
+// ---- conversion ----------------------------------------------------------------------------------------------------
+template <typename T, bool kFloat>
+float Sample(const T* source, std::size_t index) {
+    if constexpr (kFloat) {
+        return source[index];
+    } else {
+        return static_cast<float>(source[index]) * (1.0f / 32768.0f);
+    }
+}
+
+template <typename T, bool kFloat>
+void ConvertFrames(const T* in, u32 frames, u32 inChannels, Convert convert, float* out) {
+    switch (convert) {
+    case Convert::DownmixStereo:
+        for (u32 frame = 0; frame < frames; ++frame) {
+            const std::size_t base = static_cast<std::size_t>(frame) * 8;
+            const float center = kDownmixCenter * Sample<T, kFloat>(in, base + 2);
+            out[frame * 2 + 0] = kDownmixFront * Sample<T, kFloat>(in, base + 0) + center +
+                                 kDownmixSurround * (Sample<T, kFloat>(in, base + 4) + Sample<T, kFloat>(in, base + 6));
+            out[frame * 2 + 1] = kDownmixFront * Sample<T, kFloat>(in, base + 1) + center +
+                                 kDownmixSurround * (Sample<T, kFloat>(in, base + 5) + Sample<T, kFloat>(in, base + 7));
+        }
+        break;
+    case Convert::Fold51:
+        for (u32 frame = 0; frame < frames; ++frame) {
+            const std::size_t base = static_cast<std::size_t>(frame) * 8;
+            float* target = out + static_cast<std::size_t>(frame) * 6;
+            target[0] = Sample<T, kFloat>(in, base + 0);
+            target[1] = Sample<T, kFloat>(in, base + 1);
+            target[2] = Sample<T, kFloat>(in, base + 2);
+            target[3] = Sample<T, kFloat>(in, base + 3);
+            target[4] = Sample<T, kFloat>(in, base + 4) + Sample<T, kFloat>(in, base + 6);
+            target[5] = Sample<T, kFloat>(in, base + 5) + Sample<T, kFloat>(in, base + 7);
+        }
+        break;
+    case Convert::Passthrough:
+        for (std::size_t k = 0, total = static_cast<std::size_t>(frames) * inChannels; k < total; ++k)
+            out[k] = Sample<T, kFloat>(in, k);
+        break;
+    }
+}
+
+void ConvertBuffer(const Port& port, Backend& backend, const std::vector<u8>& data) {
+    const std::size_t samples = static_cast<std::size_t>(port.length) * backend.streamChannels;
+    backend.converted.resize(samples);
+    const std::size_t inSamples = static_cast<std::size_t>(port.length) * port.format.channels;
+    if (data.size() < inSamples * (port.format.isFloat ? sizeof(float) : sizeof(s16))) {
+        std::fill(backend.converted.begin(), backend.converted.end(), 0.0f);
+        return;
+    }
+    if (port.format.isFloat) {
+        backend.floatInput.resize(inSamples);
+        std::memcpy(backend.floatInput.data(), data.data(), inSamples * sizeof(float));
+        ConvertFrames<float, true>(backend.floatInput.data(), port.length, port.format.channels, backend.convert,
+                                   backend.converted.data());
+    } else {
+        backend.shortInput.resize(inSamples);
+        std::memcpy(backend.shortInput.data(), data.data(), inSamples * sizeof(s16));
+        ConvertFrames<s16, false>(backend.shortInput.data(), port.length, port.format.channels, backend.convert,
+                                  backend.converted.data());
+    }
+}
+
+// ---- the SDL stream of a port ---------------------------------------------------------------------------------------
+void OpenBackend(State& g, Port& port) {
+    Backend& backend = port.backend;
+    backend.periodUs = (static_cast<u64>(port.length) * 1000000 + port.rate / 2) / port.rate;
+    if (!MixedType(port.type) || !g.sdlReady) return;
+
+    const u32 guest = port.format.channels;
+    const u32 device = g.deviceChannels;
+    if (guest >= 6 && device >= 1 && device <= 2) {
+        backend.convert = Convert::DownmixStereo;
+        backend.streamChannels = 2;
+    } else if (guest == 8 && device == 6) {
+        backend.convert = Convert::Fold51;
+        backend.streamChannels = 6;
+    } else {
+        backend.convert = Convert::Passthrough;
+        backend.streamChannels = guest;
+    }
+    const SdlSpec spec{kSdlAudioF32, static_cast<int>(backend.streamChannels), static_cast<int>(port.rate)};
+    backend.stream = g.sdl.OpenAudioDeviceStream(kSdlDefaultPlayback, &spec, nullptr, nullptr);
+    if (backend.stream == nullptr) {
+        ORBIS_LOG_STDERR("[AudioOut] could not open an audio stream for port 0x%x: %s\n", port.handle, g.sdl.GetError());
+        return;
+    }
+    if (backend.convert == Convert::Passthrough && guest == 8 && port.format.isStd && g.sdl.SetAudioStreamInputChannelMap) {
+        // The standard layout lists the side pair before the back pair.
+        static const int kStdMap[8] = {0, 1, 2, 3, 6, 7, 4, 5};
+        g.sdl.SetAudioStreamInputChannelMap(backend.stream, kStdMap, 8);
+    }
+    g.sdl.ResumeAudioStreamDevice(backend.stream);
+
+    SdlSpec deviceSpec{};
+    int deviceFrames = 0;
+    g.sdl.GetAudioDeviceFormat(g.sdl.GetAudioStreamDevice(backend.stream), &deviceSpec, &deviceFrames);
+    const u32 guestBytes = port.length * backend.streamChannels * static_cast<u32>(sizeof(float));
+    const u32 deviceBytes = static_cast<u32>(deviceFrames) * backend.streamChannels * static_cast<u32>(sizeof(float));
+    backend.queueThresholdBytes = std::max(guestBytes, deviceBytes) * kQueueMultiplier;
+    const u32 deviceSourceFrames =
+        deviceSpec.freq > 0 ? static_cast<u32>(static_cast<u64>(deviceFrames) * port.rate / static_cast<u64>(deviceSpec.freq))
+                            : static_cast<u32>(deviceFrames);
+    const u32 deviceSourceBytes = deviceSourceFrames * backend.streamChannels * static_cast<u32>(sizeof(float));
+    backend.queueTargetBytes = std::max(deviceSourceBytes, guestBytes) + guestBytes * kQueueTargetPeriods;
+    ORBIS_LOG_STDERR("[AudioOut] port 0x%x: type %u, %u channels %s -> %u channel stream (%s), device %u channels, %u frames of %u us, queue limit %u bytes\n",
+                     port.handle, port.type, guest, port.format.isFloat ? "float" : "s16", backend.streamChannels,
+                     backend.convert == Convert::DownmixStereo ? "7.1 to stereo downmix"
+                     : backend.convert == Convert::Fold51     ? "7.1 to 5.1 fold"
+                                                              : "passthrough",
+                     device, port.length, static_cast<unsigned>(backend.periodUs), backend.queueThresholdBytes);
+}
+
+void CloseBackend(State& g, Port& port) {
+    Backend& backend = port.backend;
+    if (backend.stream != nullptr) {
+        g.sdl.DestroyAudioStream(backend.stream);
+        backend.stream = nullptr;
+    }
+}
+
+// The launcher's volume sliders and the title's per-channel volumes, applied as the gain of the stream.
+void UpdateGain(State& g, Port& port, u64 now) {
+    Backend& backend = port.backend;
+    if (backend.stream == nullptr) return;
+    if (backend.appliedGain >= 0.0f && now - backend.lastGainCheckUs < kVolumeCheckIntervalUs) return;
+    backend.lastGainCheckUs = now;
+    s32 loudest = 0;
+    for (u32 channel = 0; channel < std::min<u32>(port.format.channels, 8); ++channel)
+        loudest = std::max(loudest, port.volume[channel].load());
+    const float live = port.type == kTypeBgm ? anyps4::LiveBgmGain() : anyps4::LiveMainGain();
+    const float gain = static_cast<float>(loudest) / static_cast<float>(kVolumeMax) * live;
+    if (gain != backend.appliedGain) {
+        g.sdl.SetAudioStreamGain(backend.stream, gain);
+        backend.appliedGain = gain;
+    }
+}
+
+// The system may report a 1 ms timer while this process still sleeps in 15.6 ms steps: a process only gets the fine timer
+// when it asks for it itself.
+void RaiseTimerResolution() {
+    static const bool once = [] {
+        HMODULE winmm = LoadLibraryW(L"winmm.dll");
+        if (winmm == nullptr) return false;
+        using BeginFn = UINT(WINAPI*)(UINT);
+        const BeginFn begin = reinterpret_cast<BeginFn>(reinterpret_cast<void*>(GetProcAddress(winmm, "timeBeginPeriod")));
+        return begin != nullptr && begin(1) == 0;
+    }();
+    (void)once;
+}
+
+void PreciseSleep(Backend& backend, u64 us) {
+    if (backend.timer != nullptr) {
+        LARGE_INTEGER due;
+        due.QuadPart = -static_cast<LONGLONG>(us) * 10;  // relative, in 100 ns
+        if (SetWaitableTimer(backend.timer, &due, 0, nullptr, nullptr, FALSE)) {
+            WaitForSingleObject(backend.timer, INFINITE);
+            return;
+        }
+    }
+    std::this_thread::sleep_for(std::chrono::microseconds(us));
+}
+
+void HandleTiming(Backend& backend, u64 now) {
+    if (backend.nextOutputUs == 0) {
+        // The first buffer starts the schedule.
+        backend.nextOutputUs = now + backend.periodUs;
+        return;
+    }
+    const s64 difference = static_cast<s64>(now - backend.nextOutputUs);
+    if (difference > static_cast<s64>(kTimingResyncThresholdUs)) {
+        // Far behind: start the schedule again.
+        backend.nextOutputUs = now + backend.periodUs;
+    } else if (difference < 0) {
+        // Ahead of the schedule: wait for most of the difference.
+        const u64 wait = static_cast<u64>(-difference);
+        backend.nextOutputUs += backend.periodUs;
+        if (wait > kMinSleepThresholdUs) PreciseSleep(backend, wait - kMinSleepThresholdUs);
+    } else {
+        backend.nextOutputUs += backend.periodUs;
+    }
+}
+
+void ManageQueue(State& g, Backend& backend) {
+    const int queued = g.sdl.GetAudioStreamQueued(backend.stream);
+    if (queued >= 0 && static_cast<u32>(queued) >= backend.queueThresholdBytes) {
+        // The device is not keeping up: drop what is queued rather than let the delay grow.
+        g.sdl.ClearAudioStream(backend.stream);
+        ++backend.clears;
+    }
+}
+
+// Lets the title go on only once the device has drained the SDL queue to the target level. The pace follows the device's
+// own clock (no drift), the queue does not run dry while the thread keeps up, and a late wake-up cannot make a burst.
+// Returns false when the device did not drain the queue in time.
+bool PaceByQueue(State& g, Backend& backend) {
+    const u64 startUs = NowMicroseconds();
     for (;;) {
-        const auto now = std::chrono::steady_clock::now();
-        if (now >= slot) return;
-        const auto remaining = std::chrono::duration_cast<std::chrono::microseconds>(slot - now);
-        if (remaining > std::chrono::milliseconds(2)) {
-            Sleep(static_cast<DWORD>(remaining.count() / 1000 - 1));
-        } else {
-            SwitchToThread();
-        }
+        const int queued = g.sdl.GetAudioStreamQueued(backend.stream);
+        if (queued < 0 || static_cast<u32>(queued) <= backend.queueTargetBytes) return true;
+        if (NowMicroseconds() - startUs >= kQueueWaitMaxUs) return false;
+        PreciseSleep(backend, kQueuePollUs);
     }
 }
 
-bool StartMixer(State& state) {
-    Mixer& mixer = state.mixer;
-    static const bool timerResolution = timeBeginPeriod(1) == TIMERR_NOERROR;
-    (void)timerResolution;
-    if (mixer.running) return true;
-    if (mixer.failed) return false;
-    mixer.event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-    WAVEFORMATEX format{};
-    format.wFormatTag = WAVE_FORMAT_PCM;
-    format.nChannels = 2;
-    format.nSamplesPerSec = kMixFrequency;
-    format.wBitsPerSample = 16;
-    format.nBlockAlign = 4;
-    format.nAvgBytesPerSec = format.nSamplesPerSec * format.nBlockAlign;
-    const MMRESULT result = waveOutOpen(&mixer.device, WAVE_MAPPER, &format, reinterpret_cast<DWORD_PTR>(mixer.event), 0, CALLBACK_EVENT);
-    if (result != MMSYSERR_NOERROR) {
-        char text[160];
-        std::snprintf(text, sizeof text, "waveOutOpen failed (%u); audio ports become paced sinks", static_cast<unsigned>(result));
-        Log(text);
-        mixer.device = nullptr;
-        mixer.failed = true;
-        return false;
+void Process(State& g, Port& port, const std::vector<u8>& data) {
+    Backend& backend = port.backend;
+    const u64 now = NowMicroseconds();
+    UpdateGain(g, port, now);
+    if (backend.stream != nullptr) {
+        ConvertBuffer(port, backend, data);
+        if (!PaceByQueue(g, backend)) {
+            // The device is not draining the queue: use the wall clock schedule for this output and drop a backlog.
+            HandleTiming(backend, NowMicroseconds());
+            ManageQueue(g, backend);
+        }
+        g.sdl.PutAudioStreamData(backend.stream, backend.converted.data(),
+                                 static_cast<int>(backend.converted.size() * sizeof(float)));
+    } else {
+        HandleTiming(backend, now);
     }
-    for (std::size_t k = 0; k < kRingBuffers; ++k) {
-        mixer.buffers[k].assign(static_cast<std::size_t>(kMixFrames) * 2, 0);
-        WAVEHDR& header = mixer.headers[k];
-        std::memset(&header, 0, sizeof header);
-        header.lpData = reinterpret_cast<LPSTR>(mixer.buffers[k].data());
-        header.dwBufferLength = static_cast<DWORD>(mixer.buffers[k].size() * sizeof(s16));
-        waveOutPrepareHeader(mixer.device, &header, sizeof header);
-        header.dwFlags |= WHDR_DONE;
+    ++backend.outputs;
+    if (backend.stream != nullptr && now - backend.lastStatsUs >= kStatsIntervalUs) {
+        backend.lastStatsUs = now;
+        ORBIS_LOG_STDERR("[AudioOut] port 0x%x (type %u): %llu outputs, queue %d bytes, %llu queue clears\n", port.handle,
+                         port.type, static_cast<unsigned long long>(backend.outputs),
+                         g.sdl.GetAudioStreamQueued(backend.stream), static_cast<unsigned long long>(backend.clears));
     }
-    mixer.running = true;
-    std::thread(MixerThread).detach();
-    char text[200];
-    std::snprintf(text, sizeof text, "mixer started: waveOut stereo s16 at %u Hz, %zu buffers of %u frames (%u ms), ports queue up to %u chunks ahead",
-                  kMixFrequency, kRingBuffers, kMixFrames, kMixFrames * 1000 / kMixFrequency, kQueueAheadChunks);
-    Log(text);
-    return true;
 }
 
-void ConvertChunk(Port& port, const void* data) {
-    const u32 samples = port.samples;
-    const u32 inChannels = port.sourceChannels;
-    float peak = 0.0f;
-    const std::size_t base = port.queue.size();
-    port.queue.resize(base + static_cast<std::size_t>(samples) * 2);
-    for (u32 sample = 0; sample < samples; ++sample) {
-        float channels[8]{};
-        if (port.isFloat) {
-            const auto* source = static_cast<const float*>(data) + static_cast<std::size_t>(sample) * inChannels;
-            for (u32 c = 0; c < inChannels; ++c) channels[c] = source[c];
-        } else {
-            const auto* source = static_cast<const s16*>(data) + static_cast<std::size_t>(sample) * inChannels;
-            for (u32 c = 0; c < inChannels; ++c) channels[c] = source[c] / 32768.0f;
-        }
-        float left = 0.0f;
-        float right = 0.0f;
-        if (inChannels == 1) {
-            left = right = channels[0];
-        } else if (inChannels == 2) {
-            left = channels[0];
-            right = channels[1];
-        } else {
-            left = kFrontGain * channels[0] + kCenterGain * channels[2] + kLfeGain * channels[3] + kBackNearGain * channels[4] + kBackFarGain * channels[5] +
-                   kSideNearGain * channels[6] + kSideFarGain * channels[7];
-            right = kFrontGain * channels[1] + kCenterGain * channels[2] + kLfeGain * channels[3] + kBackFarGain * channels[4] + kBackNearGain * channels[5] +
-                    kSideFarGain * channels[6] + kSideNearGain * channels[7];
-        }
-        peak = std::max(peak, std::max(std::fabs(left), std::fabs(right)));
-        port.queue[base + static_cast<std::size_t>(sample) * 2] = left;
-        port.queue[base + static_cast<std::size_t>(sample) * 2 + 1] = right;
+void PortThread(std::shared_ptr<Port> port) {
+    State& g = Global();
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+    port->backend.timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+    std::vector<u8> working;
+    std::unique_lock lock(port->mutex);
+    for (;;) {
+        port->cv.wait(lock, [&] { return port->ready || port->closing; });
+        if (port->closing) break;
+        working.swap(port->pending);
+        lock.unlock();
+        Process(g, *port, working);
+        lock.lock();
+        working.swap(port->pending);
+        port->ready = false;
+        port->cv.notify_all();
     }
-    port.peak = std::max(port.peak, peak);
+    port->ready = false;
+    port->cv.notify_all();
+    if (port->backend.timer != nullptr) {
+        CloseHandle(port->backend.timer);
+        port->backend.timer = nullptr;
+    }
 }
 
-void MixBlock(State& state, std::vector<float>& mix) {
-    std::fill(mix.begin(), mix.end(), 0.0f);
-    for (Port& port : state.ports) {
-        if (!port.used || !port.mixed) continue;
-        const float typeGain = port.type == kPortTypeBgm ? anyps4::LiveBgmGain() : anyps4::LiveMainGain();
-        const float gainLeft = typeGain * std::clamp(port.volume[0], 0, 32768) / 32768.0f;
-        const float gainRight = typeGain * std::clamp(port.volume[1], 0, 32768) / 32768.0f;
-        const double ratio = static_cast<double>(port.freq) / kMixFrequency;
-        const bool nativeRate = port.freq == kMixFrequency;
-        const std::size_t available = port.queue.size() / 2;
-        double position = nativeRate ? 0.0 : port.resamplePosition;
-        u32 produced = 0;
-        for (; produced < kMixFrames; ++produced) {
-            const auto index = static_cast<std::size_t>(position);
-            if (index >= available) break;
-            float left = port.queue[index * 2];
-            float right = port.queue[index * 2 + 1];
-            if (!nativeRate) {
-                const std::size_t next = std::min(index + 1, available - 1);
-                const float t = static_cast<float>(position - static_cast<double>(index));
-                left = left * (1.0f - t) + port.queue[next * 2] * t;
-                right = right * (1.0f - t) + port.queue[next * 2 + 1] * t;
+void StopPort(State& g, const std::shared_ptr<Port>& port) {
+    {
+        std::lock_guard lock(port->mutex);
+        port->closing = true;
+        port->cv.notify_all();
+    }
+    if (port->thread.joinable()) port->thread.join();
+    CloseBackend(g, *port);
+    s32 expected = static_cast<s32>(port->handle);
+    g.primaryHandle.compare_exchange_strong(expected, -1);
+}
+
+// ---- sceAudioOutOpen -----------------------------------------------------------------------------------------------
+s32 OpenPort(s32 userId, s32 requestedType, u32 length, u32 sampleRate, u32 param) {
+    State& g = Global();
+    std::lock_guard lock(g.mutex);
+    if (!g.initialized) return kErrorNotInit;
+    if (length - 1 > 0x7ff || (length & 0xff) != 0) return kErrorInvalidSize;
+
+    const u32 type = static_cast<u32>(requestedType);
+    if (type != kTypePersonal && (param & 0x20000) != 0) return kErrorInvalidFormat;
+    if (type != kTypeMain && (param & 0x70000000) != 0) return kErrorInvalidFormat;
+    if ((param & 0x8ffcff00) != 0) return kErrorInvalidFormat;
+
+    if (type == kTypeAudio3d) {
+        // The console hands out a handle for this type without a port behind it.
+        return static_cast<s32>(MakeHandle(type, 0));
+    }
+    u32 first = 0;
+    u32 count = 0;
+    if (!SlotsFor(type, first, count)) return kErrorInvalidPortType;
+    if (sampleRate != kSampleRate) return kErrorInvalidSampleFreq;
+
+    Format format;
+    const u32 code = param & 0xff;
+    if (!DecodeFormat(code, format) || !FormatAllowed(type, code)) return kErrorInvalidFormat;
+
+    u32 slot = first + count;
+    for (u32 candidate = first; candidate < first + count; ++candidate) {
+        if (!g.ports[candidate] || !g.ports[candidate]->open) {
+            slot = candidate;
+            break;
+        }
+    }
+    if (slot == first + count) return kErrorPortFull;
+
+    auto port = std::make_shared<Port>();
+    port->open = true;
+    port->index = slot;
+    port->type = type;
+    port->handle = MakeHandle(type, slot);
+    port->userId = userId;
+    port->length = length;
+    port->rate = sampleRate;
+    port->param = param;
+    port->format = format;
+    OpenBackend(g, *port);
+    port->thread = std::thread(PortThread, port);
+    g.ports[slot] = port;
+    return static_cast<s32>(port->handle);
+}
+
+// ---- sceAudioOutOutputs --------------------------------------------------------------------------------------------
+struct OutputParam {
+    s32 handle;
+    s32 reserved;
+    const void* data;
+};
+
+s32 SubmitOutputs(const OutputParam* params, u32 count) {
+    State& g = Global();
+    std::array<std::shared_ptr<Port>, kMaxOutputs> selected;
+    u32 length = 0;
+    {
+        std::lock_guard lock(g.mutex);
+        if (!g.initialized) return kErrorNotInit;
+        if (count == 0 || count > kMaxOutputs) return kErrorPortFull;
+        if (params == nullptr) return kErrorInvalidPointer;
+        for (u32 i = 0; i < count; ++i) {
+            u32 type = 0;
+            u32 index = 0;
+            const u32 handle = static_cast<u32>(params[i].handle);
+            if (!SplitHandle(handle, type, index)) return kErrorInvalidPort;
+            // Two entries for one port are refused when there is more than one.
+            if (count != 1) {
+                for (u32 j = 0; j < i; ++j)
+                    if (params[j].handle == params[i].handle) return kErrorInvalidPort;
             }
-            mix[static_cast<std::size_t>(produced) * 2] += left * gainLeft;
-            mix[static_cast<std::size_t>(produced) * 2 + 1] += right * gainRight;
-            position += nativeRate ? 1.0 : ratio;
+            const std::shared_ptr<Port>& port = g.ports[index];
+            if (!port || !port->open || port->type != type) return kErrorNotOpened;
+            // All the ports of one call take buffers of the same size.
+            if (i != 0 && port->length != length) return kErrorInvalidSize;
+            length = port->length;
+            selected[i] = port;
         }
-        if (produced < kMixFrames && port.outputs > 0) ++port.underruns;
-        const auto consumed = std::min(static_cast<std::size_t>(position), available);
-        port.queue.erase(port.queue.begin(), port.queue.begin() + static_cast<std::ptrdiff_t>(consumed * 2));
-        port.resamplePosition = position - static_cast<double>(consumed);
     }
-}
 
-void MixerThread() {
-    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
-    State& state = Global();
-    Mixer& mixer = state.mixer;
-    std::vector<float> mix(static_cast<std::size_t>(kMixFrames) * 2, 0.0f);
-    for (;;) {
-        WAVEHDR& header = mixer.headers[mixer.next];
-        while (!(header.dwFlags & WHDR_DONE)) WaitForSingleObject(mixer.event, 20);
-        {
-            std::lock_guard guard(state.lock);
-            MixBlock(state, mix);
+    State& state = g;
+    s32 result = static_cast<s32>(length);
+    for (u32 i = 0; i < count; ++i) {
+        Port& port = *selected[i];
+        std::unique_lock lock(port.mutex);
+        // The previous buffer of the port has to be played out first.
+        port.cv.wait(lock, [&] { return !port.ready || port.closing; });
+        if (port.closing) {
+            result = kErrorBusy;
+            continue;
         }
-        state.drained.notify_all();
-        std::vector<s16>& buffer = mixer.buffers[mixer.next];
-        float peak = 0.0f;
-        u64 clipped = 0;
-        for (std::size_t k = 0; k < mix.size(); ++k) {
-            const float value = mix[k];
-            peak = std::max(peak, std::fabs(value));
-            if (value > 1.0f || value < -1.0f) ++clipped;
-            buffer[k] = static_cast<s16>(std::lround(std::clamp(value, -1.0f, 1.0f) * 32767.0f));
-        }
-        header.dwFlags &= ~WHDR_DONE;
-        waveOutWrite(mixer.device, &header, sizeof header);
-        mixer.next = (mixer.next + 1) % kRingBuffers;
-        {
-            std::lock_guard guard(state.lock);
-            ++mixer.blocks;
-            mixer.clipped += clipped;
-            mixer.peak = std::max(mixer.peak, peak);
-            DumpMixBlock(state, buffer);
-            RecordMixBlock(state, buffer);
-            PollFlightTrigger(state);
-        }
-    }
-}
+        const u8* data = static_cast<const u8*>(params[i].data);
+        if (data == nullptr) continue;
+        port.pending.assign(data, data + static_cast<std::size_t>(port.length) * port.format.bytesPerFrame);
+        port.ready = true;
+        port.cv.notify_all();
+        lock.unlock();
 
-void Report(State& state, Port& port, s32 handle) {
-    const auto now = std::chrono::steady_clock::now();
-    if (port.lastReport.time_since_epoch().count() != 0 && now - port.lastReport < std::chrono::seconds(10)) return;
-    port.lastReport = now;
-    char text[320];
-    std::snprintf(text, sizeof text,
-                  "port %d (type %d): %u Hz, %u ch %s%s -> %s, %llu outputs of %u samples, %llu paced, %llu resyncs, %llu waits, %llu underruns, queue %zu frames, gain %.2f/%.2f x%.2f, peak %.3f; mixer %llu blocks, %llu clipped samples, peak %.3f",
-                  handle, port.type, port.freq, port.sourceChannels, port.isFloat ? "float" : "s16", port.standardOrder ? " std" : "",
-                  port.mixed ? "mixer" : "paced sink", static_cast<unsigned long long>(port.outputs), port.samples,
-                  static_cast<unsigned long long>(port.paced), static_cast<unsigned long long>(port.resyncs),
-                  static_cast<unsigned long long>(port.waits), static_cast<unsigned long long>(port.underruns), port.queue.size() / 2,
-                  port.volume[0] / 32768.0f, port.volume[1] / 32768.0f, port.type == kPortTypeBgm ? anyps4::LiveBgmGain() : anyps4::LiveMainGain(), port.peak,
-                  static_cast<unsigned long long>(state.mixer.blocks), static_cast<unsigned long long>(state.mixer.clipped), state.mixer.peak);
-    Log(text);
-    port.peak = 0.0f;
-    state.mixer.peak = 0.0f;
-}
-
-void PaceVirtual(Port& port) {
-    const auto period = std::chrono::microseconds(static_cast<long long>(port.samples) * 1000000LL / std::max(1u, port.freq));
-    const auto now = std::chrono::steady_clock::now();
-    if (port.virtualClock.time_since_epoch().count() == 0 || port.virtualClock < now - period * 4) port.virtualClock = now;
-    port.virtualClock += period;
-    PreciseSleepUntil(port.virtualClock);
-}
-
-s32 Output(s32 handle, const void* data) {
-    auto& state = Global();
-    std::unique_lock guard(state.lock);
-    Port* port = GetPort(handle);
-    if (port == nullptr) return kErrorInvalidPort;
-    if (!port->mixed) {
-        guard.unlock();
-        PaceVirtual(*port);
-        guard.lock();
-        if (data != nullptr) {
-            ++port->outputs;
-            Report(state, *port, handle);
+        if (MixedType(port.type)) {
+            s32 expected = -1;
+            state.primaryHandle.compare_exchange_strong(expected, static_cast<s32>(port.handle));
+            if (state.primaryHandle.load() == static_cast<s32>(port.handle)) anyps4::LiveOutputCycleAdvance();
         }
-        return static_cast<s32>(port->samples);
     }
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
-    if (data == nullptr) {
-        while (!port->queue.empty() && std::chrono::steady_clock::now() < deadline) state.drained.wait_for(guard, std::chrono::milliseconds(20));
-        return static_cast<s32>(port->samples);
-    }
-    const auto period = std::chrono::microseconds(static_cast<long long>(port->samples) * 1000000LL / std::max(1u, port->freq));
-    const auto now = std::chrono::steady_clock::now();
-    if (!port->slotValid || now > port->nextSlot + period * 4 || port->queue.size() < static_cast<std::size_t>(port->samples) * kStarvedChunks * 2) {
-        if (port->slotValid) ++port->resyncs;
-        port->nextSlot = now;
-        port->slotValid = true;
-    } else if (now < port->nextSlot) {
-        const auto slot = port->nextSlot;
-        guard.unlock();
-        PreciseSleepUntil(slot);
-        guard.lock();
-        port = GetPort(handle);
-        if (port == nullptr) return kErrorInvalidPort;
-        ++port->paced;
-    }
-    port->nextSlot += period;
-    const std::size_t limit = static_cast<std::size_t>(port->samples) * kQueueAheadChunks * 2;
-    bool waited = false;
-    while (port->queue.size() >= limit && std::chrono::steady_clock::now() < deadline) {
-        waited = true;
-        state.drained.wait_for(guard, std::chrono::milliseconds(20));
-    }
-    if (waited) ++port->waits;
-    if (port->queue.size() >= limit) port->queue.erase(port->queue.begin(), port->queue.begin() + static_cast<std::ptrdiff_t>(port->samples * 2));
-    if (state.dump.firstOutput.time_since_epoch().count() == 0) state.dump.firstOutput = std::chrono::steady_clock::now();
-    DumpPortChunk(state, *port, handle, data);
-    RecordPortChunk(state, *port, handle, data);
-    ConvertChunk(*port, data);
-    ++port->outputs;
-    Report(state, *port, handle);
-    return static_cast<s32>(port->samples);
+    return result;
 }
 
 }  // namespace
@@ -700,106 +697,139 @@ extern "C" {
 
 ORBIS_SYSV_ABI s32 orbis_sceAudioOutInit() {
     Trace("sceAudioOutInit", "JfEPXVxhFqA");
+    State& g = Global();
+    std::lock_guard lock(g.mutex);
+    if (g.initStarted) return kErrorAlreadyInit;
+    g.initStarted = true;
+    for (auto& port : g.ports) port.reset();
+    g.primaryHandle.store(-1);
+
+    RaiseTimerResolution();
+    g.sdlReady = false;
+    if (!LoadSdl(g.sdl)) {
+        Log("SDL3.dll was not found (next to the executable or in libs): the audio ports run without sound");
+    } else if (!g.sdl.InitSubSystem(kSdlInitAudio)) {
+        ORBIS_LOG_STDERR("[AudioOut] SDL_InitSubSystem failed: %s; the audio ports run without sound\n", g.sdl.GetError());
+    } else {
+        SdlSpec deviceSpec{};
+        int deviceFrames = 0;
+        if (g.sdl.GetAudioDeviceFormat(kSdlDefaultPlayback, &deviceSpec, &deviceFrames) && deviceSpec.channels > 0)
+            g.deviceChannels = static_cast<u32>(deviceSpec.channels);
+        g.sdlReady = true;
+        ORBIS_LOG_STDERR("[AudioOut] SDL3 audio ready: default device %d channels at %d Hz, %d frames\n",
+                         static_cast<int>(g.deviceChannels), deviceSpec.freq, deviceFrames);
+    }
+    g.initialized = true;
     return 0;
 }
 
-ORBIS_SYSV_ABI s32 orbis_sceAudioOutOpen(s32 userId, s32 type, s32 index, u32 samples, u32 freq, u32 format) {
+ORBIS_SYSV_ABI s32 orbis_sceAudioOutOpen(s32 userId, s32 type, s32 /*index*/, u32 length, u32 sampleRate, u32 param) {
     Trace("sceAudioOutOpen", "ekNvsT22rsY");
-    if (type < 0 || (type > 4 && type != 126 && type != 127)) return kErrorInvalidPort;
-    if (samples == 0 || samples > 2048) return kErrorInvalidSize;
-    if (freq != 48000 && freq != 44100 && freq != 32000 && freq != 24000 && freq != 16000 && freq != 11025 && freq != 8000) return kErrorInvalidSampleFreq;
-    u32 channels = 0;
-    bool isFloat = false;
-    bool standardOrder = false;
-    if (!DescribeFormat(format, channels, isFloat, standardOrder)) return kErrorInvalidFormat;
-    auto& state = Global();
-    std::lock_guard guard(state.lock);
-    for (std::size_t k = 0; k < kMaxPorts; ++k) {
-        Port& port = state.ports[k];
-        if (port.used) continue;
-        port = Port{};
-        port.used = true;
-        port.type = type;
-        port.samples = samples;
-        port.freq = freq;
-        port.format = format;
-        port.sourceChannels = channels;
-        port.isFloat = isFloat;
-        port.standardOrder = standardOrder;
-        port.volume.fill(32768);
-        port.queue.reserve(static_cast<std::size_t>(samples) * (kQueueAheadChunks + 1) * 2);
-        const bool real = type == kPortTypeMain || type == kPortTypeBgm;
-        port.mixed = real && StartMixer(state);
-        const s32 handle = static_cast<s32>(k + 1);
-        char text[200];
-        std::snprintf(text, sizeof text, "sceAudioOutOpen(user %d, type %d, index %d, %u samples, %u Hz, format %#x) -> handle %d (%s)", userId, type, index,
-                      samples, freq, format, handle, port.mixed ? "mixed into waveOut" : "paced sink");
-        Log(text);
-        return handle;
-    }
-    return kErrorPortFull;
+    return OpenPort(userId, type, length, sampleRate, param);
 }
 
 ORBIS_SYSV_ABI s32 orbis_sceAudioOutClose(s32 handle) {
     Trace("sceAudioOutClose", "s1--uE9mBFw");
-    auto& state = Global();
-    std::lock_guard guard(state.lock);
-    Port* port = GetPort(handle);
-    if (port == nullptr) return kErrorInvalidPort;
-    *port = Port{};
+    State& g = Global();
+    std::shared_ptr<Port> port;
+    {
+        std::lock_guard lock(g.mutex);
+        if (!g.initialized) return kErrorNotInit;
+        u32 type = 0;
+        u32 index = 0;
+        if (!SplitHandle(static_cast<u32>(handle), type, index)) return kErrorInvalidPort;
+        port = g.ports[index];
+        if (!port || !port->open || port->type != type) return kErrorNotOpened;
+        port->open = false;
+        g.ports[index].reset();
+    }
+    StopPort(g, port);
     return 0;
 }
 
 ORBIS_SYSV_ABI s32 orbis_sceAudioOutOutput(s32 handle, const void* data) {
     Trace("sceAudioOutOutput", "QOQtbeDqsT4");
-    return Output(handle, data);
+    const OutputParam param{handle, 0, data};
+    return SubmitOutputs(&param, 1);
 }
 
 ORBIS_SYSV_ABI s32 orbis_sceAudioOutOutputs(const OutputParam* params, u32 count) {
     Trace("sceAudioOutOutputs", "w3PdaSTSwGE");
-    if (params == nullptr) return kErrorInvalidPointer;
-    if (count == 0) return kErrorInvalidSize;
-    s32 result = 0;
-    for (u32 k = 0; k < count; ++k) {
-        const s32 value = Output(params[k].handle, params[k].data);
-        if (value < 0) return value;
-        if (k == 0) result = value;
-    }
-    return result;
+    return SubmitOutputs(params, count);
 }
 
 ORBIS_SYSV_ABI s32 orbis_sceAudioOutSetVolume(s32 handle, s32 flag, const s32* volume) {
     Trace("sceAudioOutSetVolume", "b+uAV89IlxE");
+    State& g = Global();
+    std::lock_guard lock(g.mutex);
+    if (!g.initialized) return kErrorNotInit;
+    u32 type = 0;
+    u32 index = 0;
+    if (!SplitHandle(static_cast<u32>(handle), type, index)) return kErrorInvalidPort;
+    const std::shared_ptr<Port>& port = g.ports[index];
+    if (!port || !port->open || port->type != type) return kErrorNotOpened;
     if (volume == nullptr) return kErrorInvalidPointer;
-    auto& state = Global();
-    std::lock_guard guard(state.lock);
-    Port* port = GetPort(handle);
-    if (port == nullptr) return kErrorInvalidPort;
+    // One value for each channel bit that is set, in order.
+    u32 next = 0;
     for (u32 channel = 0; channel < 8; ++channel) {
-        if (flag & (1 << channel)) port->volume[channel] = volume[channel];
+        if ((flag & (1 << channel)) == 0) continue;
+        port->volume[channel].store(std::clamp(volume[next++], 0, kVolumeMax));
     }
     return 0;
 }
 
-ORBIS_SYSV_ABI s32 orbis_sceAudioOutGetPortState(s32 handle, PortState* status) {
+ORBIS_SYSV_ABI s32 orbis_sceAudioOutGetPortState(s32 handle, void* state) {
     Trace("sceAudioOutGetPortState", "GrQ9s4IrNaQ");
-    if (status == nullptr) return kErrorInvalidPointer;
-    auto& state = Global();
-    std::lock_guard guard(state.lock);
-    Port* port = GetPort(handle);
-    if (port == nullptr) return kErrorInvalidPort;
-    std::memset(status, 0, sizeof *status);
-    status->output = 1;
-    status->channel = static_cast<u8>(port->sourceChannels == 1 ? 1 : 2);
-    status->volume = 127;
+    if (state == nullptr) return kErrorInvalidPointer;
+    State& g = Global();
+    std::lock_guard lock(g.mutex);
+    if (!g.initialized) return kErrorNotInit;
+    u32 type = 0;
+    u32 index = 0;
+    if (!SplitHandle(static_cast<u32>(handle), type, index)) return kErrorInvalidPort;
+    if (!StateTypeKnown(type)) return kErrorInvalidPortType;
+    const std::shared_ptr<Port>& port = g.ports[index];
+    if (!port || !port->open || port->type != type) return kErrorNotOpened;
+
+    // u16 output, u8 channel, u8 pad, s16 volume, u16 reroute counter, u64 flag, 16 reserved bytes.
+    std::uint8_t bytes[32] = {};
+    const std::uint16_t output = 1;  // the default playback device is the connected output
+    std::uint8_t channel = 0;
+    std::int16_t volume = -1;  // not known
+    if (index >= 0x11 && index <= 0x14) {
+        // The pad speaker is always one channel and reports its own volume.
+        channel = 1;
+        volume = 127;
+    } else if (port->format.channels == 1) {
+        channel = 1;
+    } else if (port->format.channels == 2) {
+        channel = 2;
+    } else if (index < 9) {
+        // A surround port reports what the device takes: the rest is folded down.
+        channel = static_cast<std::uint8_t>(std::min<u32>(g.deviceChannels, 8));
+    }
+    std::memcpy(bytes + 0, &output, sizeof output);
+    bytes[2] = channel;
+    std::memcpy(bytes + 4, &volume, sizeof volume);
+    std::memcpy(state, bytes, sizeof bytes);
     return 0;
 }
 
-ORBIS_SYSV_ABI s32 orbis_sceAudioOutSetMixLevelPadSpk(s32 handle, s32) {
+ORBIS_SYSV_ABI s32 orbis_sceAudioOutSetMixLevelPadSpk(s32 handle, s32 mixLevel) {
     Trace("sceAudioOutSetMixLevelPadSpk", "wVwPU50pS1c");
-    auto& state = Global();
-    std::lock_guard guard(state.lock);
-    return GetPort(handle) != nullptr ? 0 : kErrorInvalidPort;
+    State& g = Global();
+    std::lock_guard lock(g.mutex);
+    if (!g.initialized) return kErrorNotInit;
+    const u32 raw = static_cast<u32>(handle);
+    if ((raw & kHandleTagMask) != kHandleTag) return kErrorInvalidPort;
+    const u32 index = raw & 0xff;
+    if (index < 0x11 || index > 0x15) return kErrorInvalidPort;
+    if (((raw >> 16) & 0xff) != kTypePadSpk) return kErrorInvalidPortType;
+    const std::shared_ptr<Port>& port = g.ports[index];
+    if (!port || !port->open) return kErrorNotOpened;
+    if (static_cast<u32>(mixLevel) > static_cast<u32>(kMixLevelPadSpkMax)) return kErrorInvalidMixLevel;
+    port->padSpkMixLevel.store(mixLevel);
+    return 0;
 }
 
-}
+}  // extern "C"

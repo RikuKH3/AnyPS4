@@ -22,7 +22,10 @@ if(NOT TARGET GPUOpen::VulkanMemoryAllocator)
 endif()
 if(NOT TARGET glslang)
     set(SKIP_GLSLANG_INSTALL ON CACHE BOOL "")
-    set(ENABLE_GLSLANG_BINARIES OFF CACHE BOOL "")
+    # AnyPS4: core/libs/prx/libSceAgcDriver (ensure_agc_glslang) reuses this glslang when it already exists and
+    # requires the glslang-standalone target, so the binaries must be built here too (install stays off).
+    set(ENABLE_GLSLANG_BINARIES ON CACHE BOOL "")
+    set(GLSLANG_ENABLE_INSTALL OFF CACHE BOOL "")
     set(ENABLE_SPVREMAPPER OFF CACHE BOOL "")
     set(ENABLE_CTEST OFF CACHE BOOL "")
     set(ENABLE_HLSL OFF CACHE BOOL "")

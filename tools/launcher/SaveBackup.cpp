@@ -1,5 +1,7 @@
 #include "SaveBackup.hpp"
 
+#include "Localization.hpp"
+
 #include <windows.h>
 
 #include <cstdio>
@@ -27,13 +29,13 @@ std::wstring Stamp(bool withTime) {
 }  // namespace
 
 std::wstring DefaultBackupName() {
-    return L"AnyPS4_SaveBackup_" + Stamp(false) + L".zip";
+    return L"Witch_SaveBackup_" + Stamp(false) + L".zip";
 }
 
 bool ExportSaves(const std::wstring& installDirectory, const std::wstring& zipFile, int& fileCount, std::wstring& error) {
     fileCount = 0;
     if (installDirectory.empty()) {
-        error = L"Choose the install folder first.";
+        error = loc::Tr(L"Choose the install folder first.");
         return false;
     }
     return CreateZip(zipFile, fs::path(installDirectory) / L"savedata", kPrefix, fileCount, error);
@@ -43,7 +45,7 @@ bool ImportSaves(const std::wstring& installDirectory, const std::wstring& zipFi
     fileCount = 0;
     previousFolder.clear();
     if (installDirectory.empty()) {
-        error = L"Choose the install folder first.";
+        error = loc::Tr(L"Choose the install folder first.");
         return false;
     }
     const fs::path install = installDirectory;
@@ -57,7 +59,7 @@ bool ImportSaves(const std::wstring& installDirectory, const std::wstring& zipFi
     }
     if (fileCount == 0) {
         fs::remove_all(staging, ec);
-        error = L"The ZIP holds no save files.";
+        error = loc::Tr(L"The ZIP holds no save files.");
         return false;
     }
     fs::path kept;
@@ -66,14 +68,14 @@ bool ImportSaves(const std::wstring& installDirectory, const std::wstring& zipFi
         fs::rename(current, kept, ec);
         if (ec) {
             fs::remove_all(staging, ec);
-            error = L"Cannot move the current saves aside (is the game running?): " + current.wstring();
+            error = loc::Fmt(L"Cannot move the current saves aside (is the game running?): {0}", {current.wstring()});
             return false;
         }
     }
     fs::rename(staging, current, ec);
     if (ec) {
         if (!kept.empty()) fs::rename(kept, current, ec);
-        error = L"Cannot put the imported saves in place.";
+        error = loc::Tr(L"Cannot put the imported saves in place.");
         return false;
     }
     previousFolder = kept.wstring();

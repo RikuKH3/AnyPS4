@@ -28,6 +28,8 @@ enum Font { kFontTitle, kFontSubtitle, kFontBody, kFontSmall, kFontCardTitle, kF
 
 void Init();
 void Shutdown();
+// Recreates the fonts for the current loc:: language (call after loc::SetLanguage; controls need WM_SETFONT again).
+void ReloadFonts();
 
 int S(int value);
 RECT Rect(int x, int y, int width, int height);
@@ -45,6 +47,8 @@ void DrawTrack(HDC dc, const RECT& track, int filledRight, COLORREF filled, COLO
 void DrawTextLine(HDC dc, const std::wstring& text, RECT rect, Font font, COLORREF color, UINT flags);
 
 void StyleWindow(HWND window);
+// Hides/reveals a top-level window through DWM without changing its visibility state for the app (it keeps painting while cloaked).
+void SetCloaked(HWND window, bool cloaked);
 void StyleScrollBars(HWND control);
 
 }  // namespace ui

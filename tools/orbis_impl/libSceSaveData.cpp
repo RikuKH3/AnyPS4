@@ -184,8 +184,23 @@ void Trace(const char* function, const char* nid) {
 }
 
 void Log(const std::string& text) {
-    std::fprintf(stderr, "[SaveData] %s\n", text.c_str());
-    std::fflush(stderr);
+    ORBIS_LOG_STDERR("[SaveData] %s\n", text.c_str());
+}
+
+// Logging only: ORBIS_LOG_STDERR is a raw fprintf(stderr, ...), so the bytes
+// must match the console's output code page (CP_ACP). Converts an fs::path to
+// that encoding for use inside Log(...) messages. Do not use this for values
+// handed to filesystem or libc APIs.
+std::string PathToAnsiForLog(const fs::path& path) {
+    const std::wstring wide = path.wstring();
+    if (wide.empty()) return {};
+    const int size = WideCharToMultiByte(CP_ACP, 0, wide.data(), static_cast<int>(wide.size()),
+                                         nullptr, 0, nullptr, nullptr);
+    if (size <= 0) return {};
+    std::string result(static_cast<std::size_t>(size), '\0');
+    WideCharToMultiByte(CP_ACP, 0, wide.data(), static_cast<int>(wide.size()),
+                        result.data(), size, nullptr, nullptr);
+    return result;
 }
 
 fs::path ExecutableDirectory() {
@@ -314,10 +329,10 @@ fs::path ResolveSaveRoot(const fs::path& saveData, const std::string& titleId, i
         fs::create_directories(root.parent_path(), error);
         fs::rename(legacy, root, error);
         if (error) {
-            Log("could not move the saves of " + legacy.string() + " into slot 1 (" + error.message() + "): using them where they are");
+            Log("could not move the saves of " + PathToAnsiForLog(legacy) + " into slot 1 (" + error.message() + "): using them where they are");
             return legacy;
         }
-        Log("moved the existing saves of " + legacy.string() + " into slot 1");
+        Log("moved the existing saves of " + PathToAnsiForLog(legacy) + " into slot 1");
     }
     return root;
 }
@@ -335,7 +350,7 @@ void ApplyRequestedSaveSlot(State& state) {
     state.saveSlot = requested;
     state.relaxedCreate = true;
     state.live->activeSlot.store(requested);
-    Log("save slot changed to " + std::to_string(requested) + ", save directory " + state.root.string());
+    Log("save slot changed to " + std::to_string(requested) + ", save directory " + PathToAnsiForLog(state.root));
 }
 
 void EnsureInitialized(State& state) {
@@ -362,7 +377,7 @@ void EnsureInitialized(State& state) {
         state.addAlias = reinterpret_cast<AliasFunction>(reinterpret_cast<void*>(GetProcAddress(libc, "AddPathAlias_nid_no_patch")));
         state.removeAlias = reinterpret_cast<UnaliasFunction>(reinterpret_cast<void*>(GetProcAddress(libc, "RemovePathAlias_nid_no_patch")));
     }
-    Log("title " + state.titleId + (state.saveSlot != 0 ? ", save slot " + std::to_string(state.saveSlot) : std::string()) + ", save directory " + state.root.string() + (state.addAlias != nullptr ? "" : " (libc path aliases unavailable: mounts will not resolve)"));
+    Log("title " + state.titleId + (state.saveSlot != 0 ? ", save slot " + std::to_string(state.saveSlot) : std::string()) + ", save directory " + PathToAnsiForLog(state.root) + (state.addAlias != nullptr ? "" : " (libc path aliases unavailable: mounts will not resolve)"));
 }
 
 Slot* FindSlot(State& state, const MountPoint* mountPoint) {
@@ -474,13 +489,13 @@ ORBIS_SYSV_ABI s32 orbis_sceSaveDataMount(const Mount* mount, MountResult* resul
         }
         Param param{};
         param.mtime = static_cast<std::int64_t>(std::time(nullptr));
-        if (!SaveParam(hostPath, param)) Log("could not write " + ParamFile(hostPath).string());
+        if (!SaveParam(hostPath, param)) Log("could not write " + PathToAnsiForLog(ParamFile(hostPath)));
         std::ofstream blocks(BlocksFile(hostPath));
         blocks << (mount->blocks != 0 ? mount->blocks : kDefaultBlocks);
     } else if (!fs::exists(ParamFile(hostPath), error)) {
         Param param{};
         param.mtime = static_cast<std::int64_t>(std::time(nullptr));
-        if (!SaveParam(hostPath, param)) Log("could not write " + ParamFile(hostPath).string());
+        if (!SaveParam(hostPath, param)) Log("could not write " + PathToAnsiForLog(ParamFile(hostPath)));
         if (!fs::exists(BlocksFile(hostPath), error)) {
             std::ofstream blocks(BlocksFile(hostPath));
             blocks << (mount->blocks != 0 ? mount->blocks : kDefaultBlocks);
@@ -492,7 +507,7 @@ ORBIS_SYSV_ABI s32 orbis_sceSaveDataMount(const Mount* mount, MountResult* resul
     CopyCString(result->mountPoint.data, sizeof result->mountPoint.data, mountPoint);
     result->mountStatus = created ? 1 : 0;
     Log("mount " + dirName + " mode " + std::to_string(mount->mountMode) + " -> " + mountPoint + (created ? " (created)" : " (existing)") + " at " +
-        hostPath.string());
+        PathToAnsiForLog(hostPath));
     return 0;
 }
 

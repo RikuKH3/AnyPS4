@@ -8,9 +8,9 @@ namespace launcher {
 constexpr int kSaveSlotCount = 5;
 
 struct Settings {
-    std::wstring gameDirectory;
-    std::wstring installDirectory;
-    std::wstring executable;
+    std::wstring gameDirectory = L"";
+    std::wstring installDirectory = L"CUSA02799";
+    std::wstring executable = L"CUSA02799\\witch.exe";
     std::wstring repoRoot;
     std::wstring buildDirectory;
     std::wstring shadps4Checkout;
@@ -18,7 +18,7 @@ struct Settings {
     std::wstring relinker;
     std::wstring python = L"python";
     std::wstring cmake = L"cmake";
-    std::wstring presentMode = L"Fifo";
+    std::wstring presentMode = L"Mailbox";
     int fpsCap = 60;
     bool validation = false;
     bool pipelineCache = true;
@@ -30,14 +30,15 @@ struct Settings {
     int musicFloor = 0;
     bool xinput = true;
     int language = 1;
+    int confirmButton = 1;  // 1 = Cross, 0 = Circle
     std::wstring resolution = L"1920x1080";
-    bool borderless = false;
+    bool borderless = true;
     int saveSlot = 1;
-    bool askSaveSlot = true;
+    bool askSaveSlot = false;
     bool uncappedFps = false;
-    bool discordEnabled = true;
+    bool discordEnabled = false;
     std::wstring discordClientId;
-    std::array<int, 24> keys{};
+    std::array<int, 25> keys{};
 };
 
 std::wstring SettingsPath();

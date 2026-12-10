@@ -34,7 +34,7 @@ const CodeRange* rangeOf(const std::vector<CodeRange>& ranges, const VirtualAddr
     return nullptr;
 }
 
-std::vector<ProgramHeader> trimToFunctions(const std::vector<std::uint8_t>& bytes, const std::vector<ProgramHeader>& headers, const std::vector<UnusedNidFilter::StrictCodeRegion>& functions, const VirtualAddress gotAddress, const ByteCount jumpRelocationBytes) {
+std::vector<ProgramHeader> trimToFunctions(const std::vector<std::uint8_t>& bytes, const std::vector<ProgramHeader>& headers, const std::vector<UnusedNidFilter::StrictCodeRegion>& functions, const VirtualAddress gotAddress, const ByteCount jumpRelocationBytes, const bool requirePlt) {
     constexpr ByteCount relaEntSize = 24;
     auto result = headers;
     for (auto& header : result) {
@@ -65,12 +65,14 @@ std::vector<ProgramHeader> trimToFunctions(const std::vector<std::uint8_t>& byte
                     break;
                 }
             }
-            if (!plt)
+            if (!plt && requirePlt)
                 throw RelinkerException("PLT not found after the last unwind function", codeEnd);
-            const ByteCount pltSize = 16 * (1 + jumpRelocationBytes / relaEntSize);
-            if (pltSize > size - *plt)
-                throw RelinkerException("PLT exceeds executable segment", header.MappedAddress + *plt);
-            codeEnd = header.MappedAddress + *plt + pltSize;
+            if (plt) {
+                const ByteCount pltSize = 16 * (1 + jumpRelocationBytes / relaEntSize);
+                if (pltSize > size - *plt)
+                    throw RelinkerException("PLT exceeds executable segment", header.MappedAddress + *plt);
+                codeEnd = header.MappedAddress + *plt + pltSize;
+            }
         }
         header.FileSize = codeEnd - header.MappedAddress;
     }
@@ -79,10 +81,10 @@ std::vector<ProgramHeader> trimToFunctions(const std::vector<std::uint8_t>& byte
 
 }
 
-CodeLayout AnalyzeCodeLayout(const std::vector<std::uint8_t>& bytes, const std::vector<ProgramHeader>& headers, const VirtualAddress gotAddress, const ByteCount jumpRelocationBytes) {
+CodeLayout AnalyzeCodeLayout(const std::vector<std::uint8_t>& bytes, const std::vector<ProgramHeader>& headers, const VirtualAddress gotAddress, const ByteCount jumpRelocationBytes, const bool requirePlt) {
     const auto functions = UnusedNidFilter::ReadExceptionFunctions(bytes, headers, {}, {});
     CodeLayout layout;
-    layout.Headers = trimToFunctions(bytes, headers, functions, gotAddress, jumpRelocationBytes);
+    layout.Headers = trimToFunctions(bytes, headers, functions, gotAddress, jumpRelocationBytes, requirePlt);
     const auto ranges = executableRanges(layout.Headers);
     const Codegen::X64InstructionDecoder decoder;
     const auto dataEnd = [&](const VirtualAddress address) -> std::optional<VirtualAddress> {

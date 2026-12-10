@@ -1,5 +1,7 @@
 #include "Zip.hpp"
 
+#include "Localization.hpp"
+
 #include <windows.h>
 
 #include <algorithm>
@@ -418,7 +420,7 @@ bool CreateZip(const fs::path& zipFile, const fs::path& root, const std::string&
     fileCount = 0;
     std::error_code ec;
     if (!fs::is_directory(root, ec)) {
-        error = L"The folder does not exist: " + root.wstring();
+        error = loc::Fmt(L"The folder does not exist: {0}", {root.wstring()});
         return false;
     }
     std::vector<fs::path> files;
@@ -428,11 +430,11 @@ bool CreateZip(const fs::path& zipFile, const fs::path& root, const std::string&
     }
     std::sort(files.begin(), files.end());
     if (files.empty()) {
-        error = L"There are no files to back up in " + root.wstring();
+        error = loc::Fmt(L"There are no files to back up in {0}", {root.wstring()});
         return false;
     }
     if (files.size() > 60000) {
-        error = L"Too many files for a ZIP archive.";
+        error = loc::Tr(L"Too many files for a ZIP archive.");
         return false;
     }
     std::vector<unsigned char> archive;
@@ -440,7 +442,7 @@ bool CreateZip(const fs::path& zipFile, const fs::path& root, const std::string&
     for (const fs::path& file : files) {
         std::vector<unsigned char> content;
         if (!ReadWhole(file, content)) {
-            error = L"Cannot read " + file.wstring();
+            error = loc::Fmt(L"Cannot read {0}", {file.wstring()});
             return false;
         }
         std::string name = prefix + Utf8(file.lexically_relative(root).generic_wstring());
@@ -487,7 +489,7 @@ bool CreateZip(const fs::path& zipFile, const fs::path& root, const std::string&
         Put32(directory, offset);
         directory.insert(directory.end(), name.begin(), name.end());
         if (archive.size() > 0xF0000000ull) {
-            error = L"The backup would be larger than 3.75 GB.";
+            error = loc::Tr(L"The backup would be larger than 3.75 GB.");
             return false;
         }
     }
@@ -505,17 +507,17 @@ bool CreateZip(const fs::path& zipFile, const fs::path& root, const std::string&
     {
         std::ofstream output(temporary, std::ios::binary | std::ios::trunc);
         if (!output) {
-            error = L"Cannot write " + temporary.wstring();
+            error = loc::Fmt(L"Cannot write {0}", {temporary.wstring()});
             return false;
         }
         output.write(reinterpret_cast<const char*>(archive.data()), static_cast<std::streamsize>(archive.size()));
         if (!output) {
-            error = L"Short write to " + temporary.wstring();
+            error = loc::Fmt(L"Short write to {0}", {temporary.wstring()});
             return false;
         }
     }
     if (!MoveFileExW(temporary.c_str(), zipFile.c_str(), MOVEFILE_REPLACE_EXISTING)) {
-        error = L"Cannot create " + zipFile.wstring();
+        error = loc::Fmt(L"Cannot create {0}", {zipFile.wstring()});
         return false;
     }
     fileCount = static_cast<int>(files.size());
@@ -527,7 +529,7 @@ bool ExtractZip(const fs::path& zipFile, const fs::path& destination, const std:
     std::vector<unsigned char> archive;
     std::error_code ec;
     if (!fs::is_regular_file(zipFile, ec) || fs::file_size(zipFile, ec) > kMaxArchive || !ReadWhole(zipFile, archive)) {
-        error = L"Cannot read the ZIP file " + zipFile.wstring();
+        error = loc::Fmt(L"Cannot read the ZIP file {0}", {zipFile.wstring()});
         return false;
     }
     std::size_t endOfDirectory = std::string::npos;
@@ -541,14 +543,14 @@ bool ExtractZip(const fs::path& zipFile, const fs::path& destination, const std:
         }
     }
     if (endOfDirectory == std::string::npos) {
-        error = L"This is not a ZIP file.";
+        error = loc::Tr(L"This is not a ZIP file.");
         return false;
     }
     const std::uint32_t entries = Get16(&archive[endOfDirectory + 10]);
     std::uint64_t cursor = Get32(&archive[endOfDirectory + 16]);
     for (std::uint32_t entry = 0; entry < entries; ++entry) {
         if (cursor + 46 > archive.size() || Get32(&archive[cursor]) != 0x02014b50) {
-            error = L"The ZIP directory is damaged.";
+            error = loc::Tr(L"The ZIP directory is damaged.");
             return false;
         }
         const unsigned char* header = &archive[cursor];
@@ -562,7 +564,7 @@ bool ExtractZip(const fs::path& zipFile, const fs::path& destination, const std:
         const std::uint32_t commentLength = Get16(header + 32);
         const std::uint64_t localOffset = Get32(header + 42);
         if (cursor + 46 + nameLength + extraLength + commentLength > archive.size()) {
-            error = L"The ZIP directory is damaged.";
+            error = loc::Tr(L"The ZIP directory is damaged.");
             return false;
         }
         const std::string rawName(reinterpret_cast<const char*>(header + 46), nameLength);
@@ -570,54 +572,54 @@ bool ExtractZip(const fs::path& zipFile, const fs::path& destination, const std:
         if (!rawName.empty() && rawName.back() == '/') continue;
         std::string name;
         if (!SafeRelativePath(rawName, name)) {
-            error = L"The ZIP holds an unsafe path: " + FromUtf8(rawName);
+            error = loc::Fmt(L"The ZIP holds an unsafe path: {0}", {FromUtf8(rawName)});
             return false;
         }
         if (!stripPrefix.empty() && name.compare(0, stripPrefix.size(), stripPrefix) == 0) name.erase(0, stripPrefix.size());
         if (name.empty()) continue;
         if ((flags & 1u) != 0) {
-            error = L"The ZIP is encrypted.";
+            error = loc::Tr(L"The ZIP is encrypted.");
             return false;
         }
         if (size > kMaxEntry || localOffset + 30 > archive.size() || Get32(&archive[localOffset]) != 0x04034b50) {
-            error = L"The ZIP entry is damaged: " + FromUtf8(name);
+            error = loc::Fmt(L"The ZIP entry is damaged: {0}", {FromUtf8(name)});
             return false;
         }
         const std::uint64_t dataStart = localOffset + 30 + Get16(&archive[localOffset + 26]) + Get16(&archive[localOffset + 28]);
         if (dataStart + packedSize > archive.size()) {
-            error = L"The ZIP entry is truncated: " + FromUtf8(name);
+            error = loc::Fmt(L"The ZIP entry is truncated: {0}", {FromUtf8(name)});
             return false;
         }
         std::vector<unsigned char> content;
         if (method == 0) {
             if (packedSize != size) {
-                error = L"The ZIP entry is damaged: " + FromUtf8(name);
+                error = loc::Fmt(L"The ZIP entry is damaged: {0}", {FromUtf8(name)});
                 return false;
             }
             content.assign(archive.begin() + static_cast<std::ptrdiff_t>(dataStart), archive.begin() + static_cast<std::ptrdiff_t>(dataStart + packedSize));
         } else if (method == 8) {
             if (!Inflate(&archive[dataStart], static_cast<std::size_t>(packedSize), static_cast<std::size_t>(size), content)) {
-                error = L"Cannot decompress " + FromUtf8(name);
+                error = loc::Fmt(L"Cannot decompress {0}", {FromUtf8(name)});
                 return false;
             }
         } else {
-            error = L"Unsupported compression method in " + FromUtf8(name);
+            error = loc::Fmt(L"Unsupported compression method in {0}", {FromUtf8(name)});
             return false;
         }
         if (Crc32Of(content.data(), content.size()) != crc) {
-            error = L"Checksum mismatch in " + FromUtf8(name);
+            error = loc::Fmt(L"Checksum mismatch in {0}", {FromUtf8(name)});
             return false;
         }
         const fs::path target = destination / fs::path(FromUtf8(name));
         fs::create_directories(target.parent_path(), ec);
         std::ofstream output(target, std::ios::binary | std::ios::trunc);
         if (!output) {
-            error = L"Cannot write " + target.wstring();
+            error = loc::Fmt(L"Cannot write {0}", {target.wstring()});
             return false;
         }
         output.write(reinterpret_cast<const char*>(content.data()), static_cast<std::streamsize>(content.size()));
         if (!output) {
-            error = L"Short write to " + target.wstring();
+            error = loc::Fmt(L"Short write to {0}", {target.wstring()});
             return false;
         }
         ++fileCount;

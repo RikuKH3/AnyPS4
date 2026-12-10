@@ -124,8 +124,7 @@ void Trace(const char* function, const char* nid) {
 }
 
 void Log(const char* text) {
-    std::fprintf(stderr, "[VideoOut] %s\n", text);
-    std::fflush(stderr);
+    ORBIS_LOG_STDERR("[VideoOut] %s\n", text);
 }
 
 u64 ProcessTimeMicroseconds() {
@@ -186,12 +185,12 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM wParam, LPARA
 }
 
 std::wstring TitleBase() {
-    wchar_t path[MAX_PATH]{};
-    GetModuleFileNameW(nullptr, path, MAX_PATH);
-    std::wstring name(path);
-    const auto slash = name.find_last_of(L"\\/");
-    if (slash != std::wstring::npos) name = name.substr(slash + 1);
-    return L"AnyPS4 - " + name;
+    wchar_t langBuf[16]{};
+    const DWORD len = GetEnvironmentVariableW(L"ORBIS_SYSTEM_PARAM_LANGUAGE", langBuf, 16);
+    if (len > 0 && len < 16 && std::wstring(langBuf) == L"0") {
+        return L"\u9B54\u5973\u3068\u767E\u9A0E\u5175 Revival";
+    }
+    return L"The Witch and the Hundred Knight: Revival Edition";
 }
 
 u32 EnvironmentNumber(const char* name) {
@@ -309,24 +308,6 @@ void Convert(const Buffer& buffer, const BufferAttribute& attribute) {
     }
 }
 
-void UpdateTitle() {
-    auto& state = Global();
-    const auto now = std::chrono::steady_clock::now();
-    ++state.fpsFrames;
-    if (state.fpsWindow.time_since_epoch().count() == 0) state.fpsWindow = now;
-    const auto elapsed = std::chrono::duration<double>(now - state.fpsWindow).count();
-    if (elapsed < 1.0) return;
-    state.fps = state.fpsFrames / elapsed;
-    state.fpsFrames = 0;
-    state.fpsWindow = now;
-    if (state.window == nullptr) return;
-    wchar_t title[256];
-    std::swprintf(title, 256, L"%ls | %ux%u | flips %llu | %.1f fps", TitleBase().c_str(), state.windowWidth, state.windowHeight,
-                  static_cast<unsigned long long>(state.flip.count), state.fps);
-    state.pendingTitle = title;
-    PostMessageW(state.window, kTitleMessage, 0, 0);
-}
-
 void Pace() {
     auto& state = Global();
     const u32 divisor = state.flipRate == 1 ? 2 : state.flipRate == 2 ? 3 : 1;
@@ -386,7 +367,6 @@ void Present(s32 bufferIndex, s64 flipArg, const PixelSource* source = nullptr) 
     state.flip.flipPendingNum = std::max(0, state.pending.fetch_sub(1) - 1);
     ++state.vblanks;
     HWND window = state.window;
-    UpdateTitle();
     if (window != nullptr && state.stagingValid && !state.directPresentation) {
         HDC dc = GetDC(window);
         if (dc != nullptr) {
@@ -450,7 +430,6 @@ __declspec(dllexport) void OrbisVideoOutFlipPresented(s32 bufferIndex, s64 flipA
     state.flip.flipPendingNum = std::max(0, state.pending.fetch_sub(1) - 1);
     ++state.vblanks;
     state.lastPresent = std::chrono::steady_clock::now();
-    UpdateTitle();
     if (state.flip.count == 1 || state.flip.count % 600 == 0) {
         char text[160];
         std::snprintf(text, sizeof text, "flip #%llu presented by the GPU: buffer %d, arg %lld, %.1f fps",

@@ -16,6 +16,7 @@
 #include "DiscordPresence.hpp"
 #include "LiveAudio.hpp"
 #include "LiveSave.hpp"
+#include "Localization.hpp"
 #include "SavePicker.hpp"
 #include "PadKeyNames.hpp"
 #include "Process.hpp"
@@ -61,6 +62,7 @@ constexpr int kIdTabHome = 130;
 constexpr int kIdTabSettings = 131;
 constexpr int kIdPresentBase = 140;
 constexpr int kIdLanguageBase = 180;
+constexpr int kIdConfirmButtonBase = 182;
 constexpr int kIdFpsBase = 145;
 constexpr int kIdKeyBase = 200;
 constexpr UINT kMessageLogLine = WM_APP + 1;
@@ -79,10 +81,11 @@ const wchar_t* const kPresentCaptions[3] = {L"Fifo", L"Mailbox", L"Immediate"};
 const int kFpsValues[2] = {30, 60};
 const wchar_t* const kFpsCaptions[2] = {L"30 fps", L"60 fps"};
 const int kLanguageValues[2] = {1, 0};
+const int kConfirmButtonValues[2] = {1, 0};
+const wchar_t* const kConfirmButtonCaptions[2] = {L"Cross", L"Circle"};
 constexpr int kResolutionCount = 5;
 const wchar_t* const kResolutionValues[kResolutionCount] = {L"1280x720", L"1920x1080", L"2560x1440", L"2560x1600", L"3840x2160"};
 const wchar_t* const kResolutionCaptions[kResolutionCount] = {L"1280x720", L"1920x1080 (Default)", L"2560x1440", L"2560x1600 (16:10)", L"3840x2160"};
-const wchar_t* const kLanguageCaptions[2] = {L"English (US)", L"Japanese"};
 const wchar_t* const kSaveSlotCaptions[launcher::kSaveSlotCount] = {L"Save Slot 1 (Default)", L"Save Slot 2", L"Save Slot 3", L"Save Slot 4", L"Save Slot 5"};
 
 struct Label {
@@ -124,11 +127,19 @@ unsigned long g_saveSeenPid = 0;
 int g_saveSeen = 0;
 launcher::DiscordPresence g_presence;
 bool g_ready = false;
+bool g_firstPaintDone = false;
 std::map<int, bool> g_checked;
 std::vector<Label> g_labels;
 std::vector<Card> g_cards;
 std::vector<Field> g_fields;
 std::vector<HWND> g_pageControls[2];
+
+// Controls whose caption is an English key that must be re-translated when the language changes.
+struct Caption {
+    int id;
+    const wchar_t* key;
+};
+std::vector<Caption> g_captions;
 
 std::wstring Widen(const char* text) {
     const int length = MultiByteToWideChar(CP_UTF8, 0, text, -1, nullptr, 0);
@@ -191,7 +202,6 @@ std::wstring BrowseFolder(const std::wstring& title) {
 }
 
 void ReadControlsIntoSettings() {
-    g_settings.gameDirectory = WindowText(Control(kIdGame));
     g_settings.installDirectory = WindowText(Control(kIdInstallDir));
     g_settings.xinput = g_checked[kIdXInput];
     g_settings.borderless = g_checked[kIdBorderless];
@@ -280,15 +290,15 @@ void PollSaveActivity() {
     }
     if (activity.savesDone == g_saveSeen) return;
     g_saveSeen = activity.savesDone;
-    AppendLog(L"The game saved in Save Slot " + std::to_wstring(activity.lastSavedSlot) + L".");
+    AppendLog(loc::Fmt(L"The game saved in Save Slot {0}.", {std::to_wstring(activity.lastSavedSlot)}));
 }
 
-int AnswerSavePrompt(unsigned long pid, const std::wstring& installDirectory) {
+int AnswerSavePrompt(unsigned long pid, const std::wstring& installDirectory, bool useXInput, int confirmButton) {
     static bool busy = false;
     int activeSlot = 0;
     if (busy || pid == 0 || !launcher::SavePromptPending(pid, activeSlot) || !launcher::AcceptSavePrompt(pid)) return -1;
     busy = true;
-    const launcher::SlotChoice choice = launcher::PickSaveSlot(installDirectory, activeSlot, [pid] { return launcher::SavePromptOpen(pid); });
+    const launcher::SlotChoice choice = launcher::PickSaveSlot(installDirectory, activeSlot, [pid] { return launcher::SavePromptOpen(pid); }, useXInput, confirmButton);
     busy = false;
     if (choice.withdrawn) return -1;
     launcher::AnswerSavePrompt(pid, choice.slot);
@@ -301,6 +311,31 @@ std::wstring LauncherPath() {
     return std::wstring(buffer, length);
 }
 
+// Make relative filesystem paths resolve from the directory containing the
+// launcher executable. Settings are not modified, so relative paths remain
+// relative in launcher.ini and in the UI.
+void SetLauncherWorkingDirectory() {
+    std::vector<wchar_t> buffer(32768, L'\0');
+
+    const DWORD length = GetModuleFileNameW(
+        nullptr,
+        buffer.data(),
+        static_cast<DWORD>(buffer.size())
+    );
+
+    if (length == 0 || length >= buffer.size())
+        return;
+
+    const std::filesystem::path executable(
+        std::wstring(buffer.data(), length)
+    );
+
+    const std::filesystem::path directory = executable.parent_path();
+
+    if (!directory.empty())
+        SetCurrentDirectoryW(directory.c_str());
+}
+
 void RefreshStatus() {
     if (!g_ready) return;
     ReadControlsIntoSettings();
@@ -309,10 +344,10 @@ void RefreshStatus() {
     g_installed = !executable.empty() && std::filesystem::exists(executable, error) &&
                   std::filesystem::exists(std::filesystem::path(g_settings.installDirectory) / L"libs" / L"libkernel.prx", error);
     g_onSteam = launcher::IsOnSteam(LauncherPath());
-    SetWindowTextW(Control(kIdSteam), g_onSteam ? L"Update Steam entry" : L"Add to Steam");
+    SetWindowTextW(Control(kIdSteam), loc::Tr(g_onSteam ? L"Update Steam entry" : L"Add to Steam"));
     EnableWindow(Control(kIdPlay), g_installed ? TRUE : FALSE);
+	EnableWindow(Control(kIdOpenFolder), g_installed);
     InvalidateRect(Control(kIdPlay), nullptr, FALSE);
-    InvalidateRect(Control(kIdInstall), nullptr, FALSE);
     InvalidateRect(g_window, nullptr, FALSE);
 }
 
@@ -326,7 +361,7 @@ std::wstring SuggestInstallDirectory(const std::wstring& gameFolder) {
 bool LaunchTitle(Settings& settings, HANDLE* process, const std::function<void(const std::wstring&)>& log) {
     const std::wstring executable = FindExecutable(settings);
     if (executable.empty()) {
-        log(L"No executable in the install folder yet: run Install first.");
+        log(loc::Tr(L"No executable in the install folder yet: run Install first."));
         return false;
     }
     settings.executable = executable;
@@ -347,7 +382,7 @@ bool LaunchTitle(Settings& settings, HANDLE* process, const std::function<void(c
     environment.emplace_back(L"ORBIS_NGS2_MUSIC_FLOOR", number);
     environment.emplace_back(L"ORBIS_PAD_CONFIG", launcher::PadConfigurationPath(settings));
     environment.emplace_back(L"ORBIS_SYSTEM_PARAM_LANGUAGE", std::to_wstring(settings.language));
-    environment.emplace_back(L"ORBIS_SYSTEM_PARAM_ENTER_BUTTON_ASSIGN", L"1");
+    environment.emplace_back(L"ORBIS_SYSTEM_PARAM_ENTER_BUTTON_ASSIGN", std::to_wstring(settings.confirmButton));
     unsigned windowWidth = 0;
     unsigned windowHeight = 0;
     if (swscanf(settings.resolution.c_str(), L"%ux%u", &windowWidth, &windowHeight) != 2) windowWidth = windowHeight = 0;
@@ -361,23 +396,34 @@ bool LaunchTitle(Settings& settings, HANDLE* process, const std::function<void(c
     std::filesystem::create_directories(std::filesystem::path(settings.installDirectory) / L"savedata" / (L"slot_" + std::to_wstring(saveSlot)), slotError);
     environment.emplace_back(L"ORBIS_NGS2_TRACE", settings.diagnostics ? L"1" : L"");
     environment.emplace_back(L"ORBIS_GNM_DUMP_EVERY", settings.diagnostics ? L"3000" : L"");
-    environment.emplace_back(L"ORBIS_GNM_LOG", settings.diagnostics ? L"info" : L"");
-    std::error_code logError;
-    const std::filesystem::path logDirectory = std::filesystem::path(settings.installDirectory) / L"anyps4" / L"log";
-    std::filesystem::create_directories(logDirectory, logError);
-    SYSTEMTIME now{};
-    GetLocalTime(&now);
-    wchar_t stamp[32];
-    swprintf(stamp, 32, L"%04u%02u%02u-%02u%02u%02u", now.wYear, now.wMonth, now.wDay, now.wHour, now.wMinute, now.wSecond);
-    const std::wstring logFile = (logDirectory / (std::wstring(L"session-") + stamp + L".log")).wstring();
+    // Diagnostics off means no logging at all: the renderer and NGS2 log level is off, the libraries do not format their
+    // own lines (ORBIS_LOG), and the game's output is discarded: no log file, no console window.
+    environment.emplace_back(L"ORBIS_GNM_LOG", settings.diagnostics ? L"info" : L"off");
+    environment.emplace_back(L"ORBIS_LOG", settings.diagnostics ? L"" : L"off");
+    std::wstring logFile;
+    if (settings.diagnostics) {
+        std::error_code logError;
+        const std::filesystem::path logDirectory = std::filesystem::path(settings.installDirectory) / L"anyps4" / L"log";
+        std::filesystem::create_directories(logDirectory, logError);
+        SYSTEMTIME now{};
+        GetLocalTime(&now);
+        wchar_t stamp[32];
+        swprintf(stamp, 32, L"%04u%02u%02u-%02u%02u%02u", now.wYear, now.wMonth, now.wDay, now.wHour, now.wMinute, now.wSecond);
+        logFile = (logDirectory / (std::wstring(L"session-") + stamp + L".log")).wstring();
+    }
     std::wstring error;
     if (launcher::StartDetached(executable, settings.installDirectory, environment, logFile, error, process)) {
-        log(L"Started " + executable + (settings.uncappedFps ? std::wstring(L" (FPS unlocked") : L" (present " + settings.presentMode + L", frame limit " +
-                  (std::to_wstring(settings.fpsCap) + L" fps")) + L", BGM " + std::to_wstring(settings.bgmVolume) + L" %, voices " +
-                  std::to_wstring(settings.mainVolume) + L" %, save slot " + std::to_wstring(saveSlot) + (settings.diagnostics ? L", diagnostics on" : L"") + L"); log " + logFile);
+        const wchar_t* startedKey =
+            settings.uncappedFps
+                ? (settings.diagnostics ? L"Started {0} (FPS unlocked, BGM {3} %, voices {4} %, save slot {5}, diagnostics on); log {6}"
+                                        : L"Started {0} (FPS unlocked, BGM {3} %, voices {4} %, save slot {5}); logging off")
+                : (settings.diagnostics ? L"Started {0} (present {1}, frame limit {2} fps, BGM {3} %, voices {4} %, save slot {5}, diagnostics on); log {6}"
+                                        : L"Started {0} (present {1}, frame limit {2} fps, BGM {3} %, voices {4} %, save slot {5}); logging off");
+        log(loc::Fmt(startedKey, {executable, settings.presentMode, std::to_wstring(settings.fpsCap), std::to_wstring(settings.bgmVolume),
+                                  std::to_wstring(settings.mainVolume), std::to_wstring(saveSlot), logFile}));
         return true;
     }
-    log(L"Could not start the title: " + error);
+    log(loc::Fmt(L"Could not start the title: {0}", {error}));
     return false;
 }
 
@@ -387,7 +433,7 @@ void StartPresence(launcher::DiscordPresence& presence, const Settings& settings
     const DWORD length = GetEnvironmentVariableW(L"ANYPS4_DISCORD_CLIENT_ID", fromEnvironment, 64);
     const std::wstring clientId = length > 0 && length < 64 ? std::wstring(fromEnvironment) : settings.discordClientId;
     if (!launcher::ValidDiscordClientId(clientId)) {
-        log(L"Discord Rich Presence is on but there is no valid application id: create one at discord.com/developers and paste it in Settings.");
+        log(loc::Tr(L"Discord Rich Presence is on but there is no valid application id: create one at discord.com/developers and paste it in Settings."));
         return;
     }
     presence.Start(clientId, process, log);
@@ -410,11 +456,12 @@ void Play() {
 
 int PlayDirect() {
     Settings settings = launcher::LoadSettings();
+    loc::SetLanguage(settings.language);
     launcher::SavePadConfiguration(settings);
     HANDLE process = nullptr;
     std::wstring last;
     if (!LaunchTitle(settings, &process, [&last](const std::wstring& line) { last = line; })) {
-        MessageBoxW(nullptr, last.c_str(), L"AnyPS4", MB_ICONERROR);
+        MessageBoxW(nullptr, last.c_str(), L"Error", MB_ICONERROR);
         return 1;
     }
     launcher::DiscordPresence presence;
@@ -422,7 +469,7 @@ int PlayDirect() {
     const unsigned long pid = GetProcessId(process);
     ui::Init();
     while (WaitForSingleObject(process, 50) == WAIT_TIMEOUT) {
-        if (settings.askSaveSlot) AnswerSavePrompt(pid, settings.installDirectory);
+        if (settings.askSaveSlot) AnswerSavePrompt(pid, settings.installDirectory, settings.xinput, settings.confirmButton);
     }
     ui::Shutdown();
     presence.Stop();
@@ -444,43 +491,45 @@ void Say(const std::wstring& text) {
 
 int ExportSavesDirect(const std::wstring& zipFile) {
     const Settings settings = launcher::LoadSettings();
+    loc::SetLanguage(settings.language);
     int count = 0;
     std::wstring error;
     if (!launcher::ExportSaves(settings.installDirectory, zipFile, count, error)) {
-        Say(L"Export failed: " + error);
+        Say(loc::Fmt(L"Export failed: {0}", {error}));
         return 1;
     }
-    Say(std::to_wstring(count) + L" files saved to " + zipFile);
+    Say(loc::Fmt(L"{0} files saved to {1}", {std::to_wstring(count), zipFile}));
     return 0;
 }
 
 int ImportSavesDirect(const std::wstring& zipFile) {
     Settings settings = launcher::LoadSettings();
+    loc::SetLanguage(settings.language);
     if (launcher::FindRunningTitle(FindExecutable(settings)) != 0) {
-        Say(L"Close the game before importing saves.");
+        Say(loc::Tr(L"Close the game before importing saves."));
         return 1;
     }
     int count = 0;
     std::wstring error;
     std::wstring previous;
     if (!launcher::ImportSaves(settings.installDirectory, zipFile, count, previous, error)) {
-        Say(L"Import failed: " + error);
+        Say(loc::Fmt(L"Import failed: {0}", {error}));
         return 1;
     }
-    Say(std::to_wstring(count) + L" files restored; the previous saves are in " + previous);
+    Say(loc::Fmt(L"{0} files restored; the previous saves are in {1}", {std::to_wstring(count), previous}));
     return 0;
 }
 
 std::wstring PickZip(bool save) {
     IFileDialog* dialog = nullptr;
     if (FAILED(CoCreateInstance(save ? CLSID_FileSaveDialog : CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dialog)))) return {};
-    const COMDLG_FILTERSPEC filters[] = {{L"ZIP archive (*.zip)", L"*.zip"}, {L"All files", L"*.*"}};
+    const COMDLG_FILTERSPEC filters[] = {{loc::Tr(L"ZIP archive (*.zip)"), L"*.zip"}, {loc::Tr(L"All files"), L"*.*"}};
     DWORD options = 0;
     dialog->GetOptions(&options);
     dialog->SetOptions(options | FOS_FORCEFILESYSTEM | (save ? FOS_OVERWRITEPROMPT : FOS_FILEMUSTEXIST));
     dialog->SetFileTypes(2, filters);
     dialog->SetDefaultExtension(L"zip");
-    dialog->SetTitle(save ? L"Export saves to" : L"Import saves from");
+    dialog->SetTitle(loc::Tr(save ? L"Export saves to" : L"Import saves from"));
     if (save) dialog->SetFileName(launcher::DefaultBackupName().c_str());
     std::wstring result;
     if (SUCCEEDED(dialog->Show(g_window))) {
@@ -501,7 +550,7 @@ std::wstring PickZip(bool save) {
 void ExportSavesClicked() {
     ReadControlsIntoSettings();
     if (g_settings.installDirectory.empty()) {
-        MessageBoxW(g_window, L"Choose the install folder first.", L"Export Saves", MB_ICONINFORMATION);
+        MessageBoxW(g_window, loc::Tr(L"Choose the install folder first."), loc::TrIn(L"dialog", L"Export Saves"), MB_ICONINFORMATION);
         return;
     }
     const std::wstring file = PickZip(true);
@@ -509,41 +558,42 @@ void ExportSavesClicked() {
     int count = 0;
     std::wstring error;
     if (launcher::ExportSaves(g_settings.installDirectory, file, count, error)) {
-        const std::wstring text = std::to_wstring(count) + L" files saved to " + file;
+        const std::wstring text = loc::Fmt(L"{0} files saved to {1}", {std::to_wstring(count), file});
         AppendLog(text);
-        MessageBoxW(g_window, text.c_str(), L"Export Saves", MB_ICONINFORMATION);
+        MessageBoxW(g_window, text.c_str(), loc::TrIn(L"dialog", L"Export Saves"), MB_ICONINFORMATION);
     } else {
-        AppendLog(L"Export failed: " + error);
-        MessageBoxW(g_window, error.c_str(), L"Export Saves", MB_ICONERROR);
+        AppendLog(loc::Fmt(L"Export failed: {0}", {error}));
+        MessageBoxW(g_window, error.c_str(), loc::TrIn(L"dialog", L"Export Saves"), MB_ICONERROR);
     }
 }
 
 void ImportSavesClicked() {
     ReadControlsIntoSettings();
     if (g_settings.installDirectory.empty()) {
-        MessageBoxW(g_window, L"Choose the install folder first.", L"Import Saves", MB_ICONINFORMATION);
+        MessageBoxW(g_window, loc::Tr(L"Choose the install folder first."), loc::TrIn(L"dialog", L"Import Saves"), MB_ICONINFORMATION);
         return;
     }
     RefreshGameRunning();
     if (g_gamePid != 0) {
-        MessageBoxW(g_window, L"Close the game before importing saves.", L"Import Saves", MB_ICONINFORMATION);
+        MessageBoxW(g_window, loc::Tr(L"Close the game before importing saves."), loc::TrIn(L"dialog", L"Import Saves"), MB_ICONINFORMATION);
         return;
     }
     const std::wstring file = PickZip(false);
     if (file.empty()) return;
-    const std::wstring question = L"Replace the saves in " + g_settings.installDirectory + L"\\savedata with the contents of " + file +
-                                  L"?\n\nThe current saves are kept in a savedata_backup_<date> folder next to them.";
-    if (MessageBoxW(g_window, question.c_str(), L"Import Saves", MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) != IDYES) return;
+    const std::wstring question = loc::Fmt(L"Replace the saves in {0}\\savedata with the contents of {1}?\n\nThe current saves are kept in a savedata_backup_<date> folder next to them.",
+                                           {g_settings.installDirectory, file});
+    if (MessageBoxW(g_window, question.c_str(), loc::TrIn(L"dialog", L"Import Saves"), MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) != IDYES) return;
     int count = 0;
     std::wstring error;
     std::wstring previous;
     if (launcher::ImportSaves(g_settings.installDirectory, file, count, previous, error)) {
-        const std::wstring text = std::to_wstring(count) + L" files restored." + (previous.empty() ? std::wstring() : L" The previous saves are in " + previous);
+        const std::wstring text = loc::Fmt(L"{0} files restored.", {std::to_wstring(count)}) +
+                                  (previous.empty() ? std::wstring() : loc::Fmt(L" The previous saves are in {0}", {previous}));
         AppendLog(text);
-        MessageBoxW(g_window, text.c_str(), L"Import Saves", MB_ICONINFORMATION);
+        MessageBoxW(g_window, text.c_str(), loc::TrIn(L"dialog", L"Import Saves"), MB_ICONINFORMATION);
     } else {
-        AppendLog(L"Import failed: " + error);
-        MessageBoxW(g_window, error.c_str(), L"Import Saves", MB_ICONERROR);
+        AppendLog(loc::Fmt(L"Import failed: {0}", {error}));
+        MessageBoxW(g_window, error.c_str(), loc::TrIn(L"dialog", L"Import Saves"), MB_ICONERROR);
     }
 }
 
@@ -562,11 +612,11 @@ void Install() {
         SetWindowTextW(Control(kIdInstallDir), g_settings.installDirectory.c_str());
     }
     if (g_settings.gameDirectory.empty() || g_settings.installDirectory.empty()) {
-        AppendLog(L"Choose the game folder (with eboot.bin) and the install folder first.");
+        AppendLog(loc::Tr(L"Choose the game folder (with eboot.bin) and the install folder first."));
         return;
     }
     if (!std::filesystem::exists(std::filesystem::path(g_settings.gameDirectory) / L"eboot.bin")) {
-        AppendLog(L"No eboot.bin in " + g_settings.gameDirectory);
+        AppendLog(loc::Fmt(L"No eboot.bin in {0}", {g_settings.gameDirectory}));
         return;
     }
     {
@@ -575,7 +625,7 @@ void Install() {
         const auto install = std::filesystem::weakly_canonical(g_settings.installDirectory, error);
         const auto rel = install.lexically_relative(game);
         if (install == game || (!rel.empty() && rel.native().rfind(L"..", 0) != 0)) {
-            AppendLog(L"The install folder must be outside the game folder: app0 becomes a junction to the game, and the game files are never copied.");
+            AppendLog(loc::Tr(L"The install folder must be outside the game folder: app0 becomes a junction to the game, and the game files are never copied."));
             return;
         }
     }
@@ -584,7 +634,7 @@ void Install() {
     EnableWindow(Control(kIdInstall), FALSE);
     std::wstring bundle;
     if (launcher::BundleAvailable(bundle)) {
-        AppendLog(L"Installing from the standalone package in " + bundle);
+        AppendLog(loc::Fmt(L"Installing from the standalone package in {0}", {bundle}));
         const std::wstring game = g_settings.gameDirectory;
         const std::wstring install = g_settings.installDirectory;
         std::thread([bundle, game, install] {
@@ -599,7 +649,7 @@ void Install() {
     if (!g_settings.shadps4Checkout.empty()) command += L" --shadps4 " + launcher::Quote(g_settings.shadps4Checkout);
     if (!g_settings.toolchainBin.empty()) command += L" --toolchain-bin " + launcher::Quote(g_settings.toolchainBin);
     if (!g_settings.relinker.empty()) command += L" --relinker " + launcher::Quote(g_settings.relinker);
-    AppendLog(L"Installing: " + command);
+    AppendLog(loc::Fmt(L"Installing: {0}", {command}));
     const std::wstring repo = g_settings.repoRoot;
     const std::wstring titleExecutable = launcher::TitleExecutablePath(g_settings.gameDirectory, g_settings.installDirectory);
     std::thread([command, repo, titleExecutable] {
@@ -621,19 +671,47 @@ void AddLabel(int page, int x, int y, int width, int height, std::function<std::
 void AddLabel(int page, int x, int y, int width, int height, const wchar_t* text, ui::Font font = ui::kFontSmall, COLORREF color = ui::kMuted,
               UINT flags = DT_LEFT | DT_VCENTER | DT_SINGLELINE) {
     const std::wstring copy = text;
-    AddLabel(page, x, y, width, height, [copy] { return copy; }, font, color, flags);
+    AddLabel(page, x, y, width, height, [copy] { return std::wstring(loc::Tr(copy.c_str())); }, font, color, flags);
+}
+
+// The owner-drawn buttons and the trackbars repaint their whole client area themselves (DrawButton / DrawSlider build an
+// off-screen bitmap and blit it). Their default WM_ERASEBKGND would first fill the window with the system button colour
+// (light grey) directly on screen, which is visible as white rectangles whenever such a control is shown or repainted slowly.
+// So the erase is swallowed here; the trackbar background (also requested through its parent) is filled with the card colour.
+constexpr UINT_PTR kSubclassNoErase = 1;
+constexpr UINT_PTR kSubclassCardErase = 2;
+
+LRESULT CALLBACK NoEraseProcedure(HWND window, UINT message, WPARAM wParam, LPARAM lParam, UINT_PTR id, DWORD_PTR) {
+    if (message == WM_ERASEBKGND) {
+        if (id == kSubclassCardErase) {
+            RECT client{};
+            GetClientRect(window, &client);
+            ui::FillSolid(reinterpret_cast<HDC>(wParam), client, ui::kCard);
+        }
+        return 1;
+    }
+    if (message == WM_NCDESTROY) RemoveWindowSubclass(window, NoEraseProcedure, id);
+    return DefSubclassProc(window, message, wParam, lParam);
 }
 
 HWND AddChild(int page, const wchar_t* className, const wchar_t* text, DWORD style, int x, int y, int width, int height, int id) {
     HWND child = CreateWindowExW(0, className, text, WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | style, S(x), S(y), S(width), S(height), g_window,
                                  reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), GetModuleHandleW(nullptr), nullptr);
+    if ((style & BS_TYPEMASK) == BS_OWNERDRAW && _wcsicmp(className, L"BUTTON") == 0) SetWindowSubclass(child, NoEraseProcedure, kSubclassNoErase, 0);
+    if (_wcsicmp(className, TRACKBAR_CLASSW) == 0) SetWindowSubclass(child, NoEraseProcedure, kSubclassCardErase, 0);
     SendMessageW(child, WM_SETFONT, reinterpret_cast<WPARAM>(ui::FontHandle(ui::kFontBody)), TRUE);
     if (page >= 0) g_pageControls[page].push_back(child);
     return child;
 }
 
+// text is an English key (see Localization.hpp). Key-binding buttons show key names and the two drop-downs show
+// their current choice, so ApplyLanguage() handles those separately.
 HWND AddButton(int page, const wchar_t* text, int x, int y, int width, int height, int id) {
-    return AddChild(page, L"BUTTON", text, BS_OWNERDRAW | WS_TABSTOP, x, y, width, height, id);
+    HWND button = AddChild(page, L"BUTTON", loc::Tr(text), BS_OWNERDRAW | WS_TABSTOP, x, y, width, height, id);
+    const bool isKey = id >= kIdKeyBase && id < kIdKeyBase + 25;
+    const bool isDropdown = id == kIdResolution || id == kIdSaveSlot;
+    if (!isKey && !isDropdown) g_captions.push_back({id, text});
+    return button;
 }
 
 HWND AddField(int page, const std::wstring& text, int x, int y, int width, int height, int id) {
@@ -683,53 +761,58 @@ void CreateControls() {
     AddButton(-1, L"Home", 912, 32, 108, 36, kIdTabHome);
     AddButton(-1, L"⚙  Settings", 1028, 32, 128, 36, kIdTabSettings);
 
-    AddCard(kPageHome, 24, 112, 1132, 216, L"GAME");
-    AddLabel(kPageHome, 44, 150, 600, 18, L"Game folder (the one that contains eboot.bin)");
-    AddField(kPageHome, g_settings.gameDirectory, 44, 172, 932, 38, kIdGame);
-    AddButton(kPageHome, L"Browse...", 988, 172, 148, 38, kIdGameBrowse);
-    AddLabel(kPageHome, 44, 216, 1092, 20, [] {
-        return g_installed ? std::wstring(L"Ready to play. Install again only if you move the game folder or change its files.")
-                           : std::wstring(L"Pick your game folder, then press Install (it takes a few seconds). Your game files are never copied.");
-    });
-    AddLabel(kPageHome, 652, 150, 484, 18, [] { return L"Active save slot: " + std::wstring(kSaveSlotCaptions[SaveSlotIndex()]); }, ui::kFontSmall, ui::kVioletLight,
-             DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
-    AddButton(kPageHome, L"PLAY", 44, 246, 400, 64, kIdPlay);
-    AddButton(kPageHome, L"Install", 456, 246, 200, 64, kIdInstall);
-    AddButton(kPageHome, L"Open install folder", 668, 246, 210, 64, kIdOpenFolder);
-    AddButton(kPageHome, L"Add to Steam", 890, 246, 246, 64, kIdSteam);
+    // Home page
+    AddCard(kPageHome, 24, 112, 1132, 148, L"GAME");
 
-    AddCard(kPageHome, 24, 344, 1132, 324, L"ACTIVITY");
+    AddLabel(kPageHome, 44, 150, 600, 20, [] {
+        return std::wstring(loc::Tr(g_installed ? L"Ready to play." : L"Asset files not found."));
+    });
+
+    AddLabel(kPageHome, 652, 150, 484, 18,
+             [] { return loc::Fmt(L"Active save slot: {0}", {loc::Tr(kSaveSlotCaptions[SaveSlotIndex()])}); },
+             ui::kFontSmall, ui::kVioletLight,
+             DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+
+    AddButton(kPageHome, L"PLAY", 44, 180, 356, 64, kIdPlay);
+    AddButton(kPageHome, L"Open game folder", 412, 180, 356, 64, kIdOpenFolder);
+    AddButton(kPageHome, L"Add to Steam", 780, 180, 356, 64, kIdSteam);
+
+    AddCard(kPageHome, 24, 276, 1132, 392, L"ACTIVITY");
     {
-        g_fields.push_back({kPageHome, ui::Rect(44, 384, 1092, 268), nullptr});
-        g_log = AddChild(kPageHome, L"EDIT", L"", ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL, 52, 390, 1076, 256, kIdLog);
+        g_fields.push_back({kPageHome, ui::Rect(44, 316, 1092, 336), nullptr});
+        g_log = AddChild(kPageHome, L"EDIT", L"",
+                         ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL,
+                         52, 322, 1076, 324, kIdLog);
         g_fields.back().edit = g_log;
         SendMessageW(g_log, WM_SETFONT, reinterpret_cast<WPARAM>(ui::FontHandle(ui::kFontMono)), TRUE);
         ui::StyleScrollBars(g_log);
     }
 
     AddCard(kPageSettings, 24, 112, 340, 140, L"PATHS AND SAVES");
-    AddLabel(kPageSettings, 44, 146, 300, 18, L"Install folder (outside the game folder)");
+    AddLabel(kPageSettings, 44, 146, 300, 18, L"Game folder");
     AddField(kPageSettings, g_settings.installDirectory, 44, 168, 190, 36, kIdInstallDir);
     AddButton(kPageSettings, L"Browse...", 242, 168, 102, 36, kIdInstallBrowse);
-    AddButton(kPageSettings, L"Open folder", 44, 212, 92, 30, kIdOpenFolder + 1000);
-    AddButton(kPageSettings, L"Export Saves", 142, 212, 98, 30, kIdExportSaves);
-    AddButton(kPageSettings, L"Import Saves", 246, 212, 98, 30, kIdImportSaves);
+    AddButton(kPageSettings, L"Open folder", 44, 212, 116, 30, kIdOpenFolder + 1000);
+    AddButton(kPageSettings, L"Export Saves", 164, 212, 88, 30, kIdExportSaves);
+    AddButton(kPageSettings, L"Import Saves", 256, 212, 88, 30, kIdImportSaves);
 
-    AddCard(kPageSettings, 24, 264, 340, 186, L"GAME AND DISCORD");
-    AddLabel(kPageSettings, 44, 300, 92, 28, L"Game language", ui::kFontSmall, ui::kText);
-    for (int k = 0; k < 2; ++k) AddButton(kPageSettings, kLanguageCaptions[k], 140 + k * 102, 300, 98, 28, kIdLanguageBase + k);
-    AddCheckbox(kPageSettings, L"Discord Rich Presence while the game runs", 44, 342, 300, kIdDiscord, g_settings.discordEnabled);
-    AddLabel(kPageSettings, 44, 374, 300, 16, L"Discord application id (discord.com/developers)");
-    AddField(kPageSettings, g_settings.discordClientId, 44, 394, 300, 30, kIdDiscordId);
+    AddCard(kPageSettings, 24, 264, 340, 216, L"GAME AND DISCORD");
+    AddLabel(kPageSettings, 44, 300, 92, 28, L"Text language", ui::kFontSmall, ui::kText);
+    for (int k = 0; k < 2; ++k) AddButton(kPageSettings, loc::NativeLanguageName(kLanguageValues[k]), 140 + k * 102, 300, 98, 28, kIdLanguageBase + k);
+    AddLabel(kPageSettings, 44, 334, 92, 28, L"Confirm button", ui::kFontSmall, ui::kText);
+    for (int k = 0; k < 2; ++k) AddButton(kPageSettings, kConfirmButtonCaptions[k], 140 + k * 102, 334, 98, 28, kIdConfirmButtonBase + k);
+    AddCheckbox(kPageSettings, L"Discord Rich Presence while the game runs", 44, 374, 300, kIdDiscord, g_settings.discordEnabled);
+    AddLabel(kPageSettings, 44, 406, 300, 20, L"Discord application id (discord.com/developers)");
+    AddField(kPageSettings, g_settings.discordClientId, 44, 426, 300, 30, kIdDiscordId);
 
     AddCard(kPageSettings, 376, 112, 340, 368, L"GRAPHICS");
     AddLabel(kPageSettings, 396, 146, 88, 28, L"Present mode", ui::kFontSmall, ui::kText);
     for (int k = 0; k < 3; ++k) AddButton(kPageSettings, kPresentCaptions[k], 488 + k * 70, 146, 66, 28, kIdPresentBase + k);
     AddLabel(kPageSettings, 396, 180, 88, 28, L"Frame limit", ui::kFontSmall, ui::kText);
     for (int k = 0; k < 2; ++k) AddButton(kPageSettings, kFpsCaptions[k], 488 + k * 70, 180, 66, 28, kIdFpsBase + k);
-    AddLabel(kPageSettings, 396, 216, 300, 16, L"Window Size (Output)", ui::kFontSmall, ui::kText);
+    AddLabel(kPageSettings, 396, 211, 300, 20, L"Window Size (Output)", ui::kFontSmall, ui::kText);
     AddButton(kPageSettings, kResolutionCaptions[ResolutionIndex()], 396, 234, 300, 28, kIdResolution);
-    AddLabel(kPageSettings, 396, 264, 300, 32, L"Scales display window. Internal game render stays 1080p.", ui::kFontSmall, ui::kMuted, DT_LEFT | DT_TOP | DT_WORDBREAK);
+    AddLabel(kPageSettings, 396, 264, 300, 36, L"Scales display window. Internal game render stays 1080p.", ui::kFontSmall, ui::kMuted, DT_LEFT | DT_TOP | DT_WORDBREAK);
     AddCheckbox(kPageSettings, L"Borderless Fullscreen", 396, 302, 300, kIdBorderless, g_settings.borderless);
     AddCheckbox(kPageSettings, L"Unlock FPS (no frame limit, no V-Sync)", 396, 332, 300, kIdUncapped, g_settings.uncappedFps);
     AddCheckbox(kPageSettings, L"Persistent pipeline cache", 396, 362, 300, kIdPipelineCache, g_settings.pipelineCache);
@@ -739,53 +822,102 @@ void CreateControls() {
     EnableWindow(Control(kIdResolution), g_settings.borderless ? FALSE : TRUE);
     UpdateUncappedControls();
 
-    AddCard(kPageSettings, 24, 462, 340, 206, L"SAVE SLOT");
-    AddLabel(kPageSettings, 44, 496, 300, 16, L"Slot the game loads and saves in", ui::kFontSmall, ui::kText);
-    AddButton(kPageSettings, kSaveSlotCaptions[SaveSlotIndex()], 44, 516, 300, 28, kIdSaveSlot);
-    AddCheckbox(kPageSettings, L"Ask which slot when saving at the fairy", 44, 552, 300, kIdAskSaveSlot, g_settings.askSaveSlot);
-    AddLabel(kPageSettings, 44, 584, 300, 44, L"Each slot has its own saves. A running game uses a new slot from its next save.",
+    AddCard(kPageSettings, 24, 486, 340, 182, L"SAVE SLOT");
+    AddLabel(kPageSettings, 44, 521, 300, 20, L"Slot the game loads and saves in", ui::kFontSmall, ui::kText);
+    AddButton(kPageSettings, kSaveSlotCaptions[SaveSlotIndex()], 44, 544, 300, 28, kIdSaveSlot);
+    AddCheckbox(kPageSettings, L"Ask which slot when saving at the fairy", 44, 576, 300, kIdAskSaveSlot, g_settings.askSaveSlot);
+    AddLabel(kPageSettings, 44, 608, 300, 44, L"Each slot has its own saves. A running game uses a new slot from its next save.",
              ui::kFontSmall, ui::kMuted, DT_LEFT | DT_TOP | DT_WORDBREAK);
 
     AddCard(kPageSettings, 376, 492, 340, 176, L"AUDIO");
-    AddLabel(kPageSettings, 456, 504, 240, 20, [] { return g_gameRunning ? std::wstring(L"Live: the running game follows these sliders") : std::wstring(L"Applied live while the game runs"); },
-             ui::kFontSmall, ui::kMuted, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
-    AddSlider(kPageSettings, kIdBgm, 530, [] { return L"Music (BGM): " + std::to_wstring(SendMessageW(Control(kIdBgm), TBM_GETPOS, 0, 0)) + L" %"; }, g_settings.bgmVolume);
-    AddSlider(kPageSettings, kIdMain, 570, [] { return L"Voices and effects: " + std::to_wstring(SendMessageW(Control(kIdMain), TBM_GETPOS, 0, 0)) + L" %"; },
+    AddLabel(kPageSettings, 456, 504, 240, 20, L"Applied live while the game runs", ui::kFontSmall, ui::kMuted, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+    AddSlider(kPageSettings, kIdBgm, 530, [] { return loc::Fmt(L"Music (BGM): {0} %", {std::to_wstring(SendMessageW(Control(kIdBgm), TBM_GETPOS, 0, 0))}); }, g_settings.bgmVolume);
+    AddSlider(kPageSettings, kIdMain, 570, [] { return loc::Fmt(L"Voices and effects: {0} %", {std::to_wstring(SendMessageW(Control(kIdMain), TBM_GETPOS, 0, 0))}); },
               g_settings.mainVolume);
     AddSlider(kPageSettings, kIdFloor, 610,
-              [] { return L"Music floor when the title mutes it: " + std::to_wstring(SendMessageW(Control(kIdFloor), TBM_GETPOS, 0, 0)) + L" %"; },
+              [] { return loc::Fmt(L"Music floor when the title mutes it: {0} %", {std::to_wstring(SendMessageW(Control(kIdFloor), TBM_GETPOS, 0, 0))}); },
               g_settings.musicFloor);
 
     AddCard(kPageSettings, 728, 112, 428, 556, L"CONTROLS");
     AddLabel(kPageSettings, 748, 146, 388, 18, L"Click a key to change it. Escape cancels.");
     std::size_t count = 0;
     const anyps4::PadBinding* bindings = anyps4::PadBindings(count);
-    for (std::size_t k = 0; k < count; ++k) {
-        const int column = static_cast<int>(k / 12);
-        const int row = static_cast<int>(k % 12);
-        const int x = 748 + column * 196;
-        const int y = 176 + row * 28;
-        AddLabel(kPageSettings, x, y, 104, 24, Widen(bindings[k].label).c_str(), ui::kFontSmall, ui::kText);
-        AddButton(kPageSettings, Widen(anyps4::PadKeyName_(g_settings.keys[k]).c_str()).c_str(), x + 106, y, 82, 24, kIdKeyBase + static_cast<int>(k));
+    
+    // Display order, without changing the original binding indices.
+    static constexpr std::size_t displayOrder[] = {
+        // First column
+        0, 1, 2, 3, 14, 4, 5, 6, 7, 8, 9, 10, 11,
+    
+        // Second column
+        12, 13, 16, 17, 18, 19, 20, 21, 22, 23, 15, 24
+    };
+    
+    for (std::size_t k = 0; k < count && k < std::size(displayOrder); ++k) {
+        const std::size_t bindingIndex = displayOrder[k];
+    
+        const int column = static_cast<int>(k / 13);
+        const int row = static_cast<int>(k % 13);
+        const int y = 176 + row * 26;
+    
+        if (column == 0) {
+            const int x = 748;
+    
+            AddLabel(kPageSettings, x, y, 72, 24,
+                     Widen(bindings[bindingIndex].label).c_str(),
+                     ui::kFontSmall, ui::kText);
+    
+            AddButton(kPageSettings,
+                      Widen(anyps4::PadKeyName_(
+                          g_settings.keys[bindingIndex]).c_str()).c_str(),
+                      x + 82, y, 82, 24,
+                      kIdKeyBase + static_cast<int>(bindingIndex));
+        }
+        else {
+            const int x = 924;
+    
+            AddLabel(kPageSettings, x, y, 132, 24,
+                     Widen(bindings[bindingIndex].label).c_str(),
+                     ui::kFontSmall, ui::kText);
+    
+            AddButton(kPageSettings,
+                      Widen(anyps4::PadKeyName_(
+                          g_settings.keys[bindingIndex]).c_str()).c_str(),
+                      x + 136, y, 76, 24,
+                      kIdKeyBase + static_cast<int>(bindingIndex));
+        }
     }
     AddCheckbox(kPageSettings, L"Use an XInput gamepad (slot 1) when connected", 748, 520, 380, kIdXInput, g_settings.xinput);
+    AddLabel(kPageSettings, 748, 548, 360, 32, L"Touch pad (right side) is mapped to \"B + View button\"", ui::kFontSmall, ui::kMuted, DT_LEFT | DT_TOP | DT_WORDBREAK);
 
-    AppendLog(L"AnyPS4 launcher. Settings: " + launcher::SettingsPath());
-    std::wstring bundle;
-    if (launcher::BundleAvailable(bundle)) {
-        AppendLog(L"Standalone package: " + bundle + L" (Install needs no compiler, Python or CMake).");
-    } else {
-        AppendLog(L"Repository " + g_settings.repoRoot + L", build directory " + g_settings.buildDirectory +
-                  (g_settings.shadps4Checkout.empty() ? L" (no shadPS4 checkout configured: functions keep NID names)" : L", shadPS4 " + g_settings.shadps4Checkout));
-    }
+//    AppendLog(L"AnyPS4 launcher settings: " + launcher::SettingsPath());
+//    std::wstring bundle;
+//    if (launcher::BundleAvailable(bundle)) {
+//        AppendLog(L"Standalone package: " + bundle + L" (Install needs no compiler, Python or CMake).");
+//    } else {
+//        AppendLog(L"Repository " + g_settings.repoRoot + L", build directory " + g_settings.buildDirectory +
+//                  (g_settings.shadps4Checkout.empty() ? L" (no shadPS4 checkout configured: functions keep NID names)" : L", shadPS4 " + g_settings.shadps4Checkout));
+//    }
 }
 
 void ShowPage(int page) {
     g_page = page;
+    // Toggling dozens of child controls one by one lets each of them paint itself immediately (default light-grey
+    // background) before the parent has repainted the cards underneath, which shows up as white rectangles for a moment.
+    // So freeze drawing of the window, flip all controls, then repaint everything once: parent first, children after.
+    // (Only while the window is visible: WM_SETREDRAW(TRUE) would otherwise make a not-yet-shown window visible.)
+    const bool freeze = g_window != nullptr && IsWindowVisible(g_window);
+    if (freeze) SendMessageW(g_window, WM_SETREDRAW, FALSE, 0);
     for (int p = 0; p < 2; ++p) {
-        for (HWND control : g_pageControls[p]) ShowWindow(control, p == page ? SW_SHOW : SW_HIDE);
+        if (p == page) continue;
+        for (HWND control : g_pageControls[p]) ShowWindow(control, SW_HIDE);
     }
-    InvalidateRect(g_window, nullptr, FALSE);
+    for (HWND control : g_pageControls[page]) ShowWindow(control, SW_SHOW);
+    if (freeze) {
+        SendMessageW(g_window, WM_SETREDRAW, TRUE, 0);
+        RedrawWindow(g_window, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW);
+    } else {
+        InvalidateRect(g_window, nullptr, FALSE);
+    }
     InvalidateRect(Control(kIdTabHome), nullptr, FALSE);
     InvalidateRect(Control(kIdTabSettings), nullptr, FALSE);
 }
@@ -794,10 +926,10 @@ void PaintWindow(HDC dc, const RECT& client) {
     const int width = client.right - client.left;
     ui::FillSolid(dc, client, ui::kBackground);
     ui::HeaderBackdrop(dc, RECT{0, 0, width, S(kHeaderHeight)}, width, S(kHeaderHeight), 0, 0);
-    ui::DrawTextLine(dc, L"AnyPS4", ui::Rect(28, 8, 400, 40), ui::kFontTitle, RGB(255, 255, 255), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-    ui::DrawTextLine(dc, L"The Witch and the Hundred Knight: Revival Edition  (CUSA02799)", ui::Rect(30, 50, 600, 20), ui::kFontSubtitle, RGB(214, 208, 246),
+    ui::DrawTextLine(dc, loc::Tr(L"The Witch and the Hundred Knight: Revival Edition"), ui::Rect(28, 8, 800, 40), ui::kFontTitle, RGB(255, 255, 255), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    ui::DrawTextLine(dc, loc::Tr(L"Native Windows runtime."), ui::Rect(30, 50, 600, 20), ui::kFontSubtitle, RGB(214, 208, 246),
                      DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-    ui::DrawTextLine(dc, L"Native Windows runtime  ·  developed and tested only for this game", ui::Rect(30, 68, 600, 18), ui::kFontSmall, RGB(160, 164, 214),
+    ui::DrawTextLine(dc, loc::Tr(L"Developed and tested only for this game."), ui::Rect(30, 68, 600, 18), ui::kFontSmall, RGB(160, 164, 214),
                      DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
     for (const Card& card : g_cards) {
@@ -807,7 +939,7 @@ void PaintWindow(HDC dc, const RECT& client) {
         title.left += S(20);
         title.top += S(14);
         title.bottom = title.top + S(16);
-        ui::DrawTextLine(dc, card.title, title, ui::kFontCardTitle, ui::kVioletLight, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        ui::DrawTextLine(dc, loc::Tr(card.title.c_str()), title, ui::kFontCardTitle, ui::kVioletLight, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
     }
     for (const Field& field : g_fields) {
         if (field.page != g_page) continue;
@@ -819,7 +951,7 @@ void PaintWindow(HDC dc, const RECT& client) {
         ui::DrawTextLine(dc, label.text(), label.rect, label.font, label.color, label.flags);
     }
     if (g_page == kPageHome) {
-        const std::wstring text = g_installed ? L"Ready" : L"Not installed";
+        const std::wstring text = loc::Tr(g_installed ? L"Ready" : L"Not ready");
         const COLORREF color = g_installed ? ui::kGreen : ui::kAmber;
         RECT measure = {0, 0, 0, 0};
         HGDIOBJ previous = SelectObject(dc, ui::FontHandle(ui::kFontButton));
@@ -832,7 +964,7 @@ void PaintWindow(HDC dc, const RECT& client) {
         const int rowHeight = S(24);
         const int left = right - textWidth - S(8) - dot;
         if (g_onSteam) {
-            const std::wstring badge = L"On Steam";
+            const std::wstring badge = loc::Tr(L"On Steam");
             RECT badgeMeasure = {0, 0, 0, 0};
             HGDIOBJ badgePrevious = SelectObject(dc, ui::FontHandle(ui::kFontSmall));
             DrawTextW(dc, badge.c_str(), static_cast<int>(badge.size()), &badgeMeasure, DT_CALCRECT | DT_SINGLELINE);
@@ -856,15 +988,16 @@ Kind KindOf(int id) {
     if (id == kIdPlay) return Kind::Primary;
     if (id == kIdResolution || id == kIdSaveSlot) return Kind::Dropdown;
     if (id == kIdTabHome || id == kIdTabSettings) return Kind::Tab;
-    if ((id >= kIdPresentBase && id < kIdPresentBase + 3) || (id >= kIdFpsBase && id < kIdFpsBase + 2) || (id >= kIdLanguageBase && id < kIdLanguageBase + 2)) return Kind::Segment;
+    if ((id >= kIdPresentBase && id < kIdPresentBase + 3) || (id >= kIdFpsBase && id < kIdFpsBase + 2) || (id >= kIdLanguageBase && id < kIdLanguageBase + 2) || (id >= kIdConfirmButtonBase && id < kIdConfirmButtonBase + 2)) return Kind::Segment;
     if (IsCheckbox(id)) return Kind::Check;
-    if (id >= kIdKeyBase && id < kIdKeyBase + 24) return Kind::Key;
+    if (id >= kIdKeyBase && id < kIdKeyBase + 25) return Kind::Key;
     return Kind::Secondary;
 }
 
 bool IsSegmentSelected(int id) {
     if (id >= kIdPresentBase && id < kIdPresentBase + 3) return g_settings.presentMode == kPresentModes[id - kIdPresentBase];
     if (id >= kIdLanguageBase && id < kIdLanguageBase + 2) return g_settings.language == kLanguageValues[id - kIdLanguageBase];
+    if (id >= kIdConfirmButtonBase && id < kIdConfirmButtonBase + 2) return g_settings.confirmButton == kConfirmButtonValues[id - kIdConfirmButtonBase];
     return g_settings.fpsCap == kFpsValues[id - kIdFpsBase];
 }
 
@@ -928,8 +1061,7 @@ void DrawButton(const DRAWITEMSTRUCT* item) {
         break;
     }
     case Kind::Secondary: {
-        const bool highlight = id == kIdInstall && !g_installed && !disabled;
-        ui::FillRound(dc, r, S(12), pressed ? ui::kCard : (hover ? ui::kButtonHover : ui::kButton), highlight ? ui::kViolet : ui::kCardBorder);
+        ui::FillRound(dc, r, S(12), pressed ? ui::kCard : (hover ? ui::kButtonHover : ui::kButton), ui::kCardBorder);
         ui::DrawTextLine(dc, caption, r, width < S(130) ? ui::kFontSmall : ui::kFontButton, disabled ? ui::kDisabled : ui::kText, center);
         break;
     }
@@ -1049,7 +1181,9 @@ void PersistSettings() {
 }
 
 int ChooseFromMenu(int control, int firstItem, int count, const wchar_t* const* captions, int selected) {
-    g_menuCaptions = captions;
+    std::vector<const wchar_t*> shown(static_cast<std::size_t>(count));
+    for (int k = 0; k < count; ++k) shown[static_cast<std::size_t>(k)] = loc::Tr(captions[k]);
+    g_menuCaptions = shown.data();
     g_menuSelected = selected;
     HMENU menu = CreatePopupMenu();
     for (int k = 0; k < count; ++k) AppendMenuW(menu, MF_OWNERDRAW, static_cast<UINT_PTR>(firstItem + k), reinterpret_cast<LPCWSTR>(static_cast<ULONG_PTR>(k)));
@@ -1062,8 +1196,9 @@ int ChooseFromMenu(int control, int firstItem, int count, const wchar_t* const* 
     GetWindowRect(Control(control), &button);
     const int chosen = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN, button.left, button.bottom + S(2), 0, g_window, nullptr);
     DestroyMenu(menu);
+    g_menuCaptions = nullptr;
     if (chosen < firstItem || chosen >= firstItem + count) return -1;
-    SetWindowTextW(Control(control), captions[chosen - firstItem]);
+    SetWindowTextW(Control(control), shown[static_cast<std::size_t>(chosen - firstItem)]);
     InvalidateRect(Control(control), nullptr, FALSE);
     return chosen - firstItem;
 }
@@ -1082,31 +1217,54 @@ void ChooseSaveSlot() {
     InvalidateRect(g_window, nullptr, FALSE);
     PersistSettings();
     if (g_gamePid == 0) return;
-    const std::wstring name = L"Save Slot " + std::to_wstring(g_settings.saveSlot);
+    const std::wstring name = loc::Fmt(L"Save Slot {0}", {std::to_wstring(g_settings.saveSlot)});
     if (launcher::PushLiveSaveSlot(g_gamePid, g_settings.saveSlot)) {
-        AppendLog(name + L" selected. The running game uses it from its next save, autosaves included.");
+        AppendLog(loc::Fmt(L"{0} selected. The running game uses it from its next save, autosaves included.", {name}));
     } else {
-        AppendLog(name + L" selected, but the running game has not opened its save system yet: close it and press PLAY to use the new slot.");
+        AppendLog(loc::Fmt(L"{0} selected, but the running game has not opened its save system yet: close it and press PLAY to use the new slot.", {name}));
     }
 }
 
 void AnswerSavePromptInWindow() {
-    const int slot = AnswerSavePrompt(g_gamePid, g_settings.installDirectory);
+    const int slot = AnswerSavePrompt(g_gamePid, g_settings.installDirectory, g_settings.xinput, g_settings.confirmButton);
     if (slot < 0) return;
     if (slot == 0) {
-        AppendLog(L"The save was canceled.");
+        AppendLog(loc::Tr(L"The save was canceled."));
         return;
     }
     g_settings.saveSlot = slot;
-    SetWindowTextW(Control(kIdSaveSlot), kSaveSlotCaptions[SaveSlotIndex()]);
+    SetWindowTextW(Control(kIdSaveSlot), loc::Tr(kSaveSlotCaptions[SaveSlotIndex()]));
     InvalidateRect(g_window, nullptr, FALSE);
     PersistSettings();
-    AppendLog(L"Saving in Save Slot " + std::to_wstring(slot) + L".");
+    AppendLog(loc::Fmt(L"Saving in Save Slot {0}.", {std::to_wstring(slot)}));
+}
+
+// Applies g_settings.language to the whole window: fonts, captions, drop-downs and everything painted from keys.
+void ApplyLanguage() {
+    loc::SetLanguage(g_settings.language);
+    ui::ReloadFonts();
+    for (HWND child = GetWindow(g_window, GW_CHILD); child != nullptr; child = GetWindow(child, GW_HWNDNEXT)) {
+        SendMessageW(child, WM_SETFONT, reinterpret_cast<WPARAM>(ui::FontHandle(child == g_log ? ui::kFontMono : ui::kFontBody)), FALSE);
+    }
+    SetWindowTextW(g_window, loc::Tr(L"Game Launcher"));
+    for (const Caption& caption : g_captions) SetWindowTextW(Control(caption.id), loc::Tr(caption.key));
+    SetWindowTextW(Control(kIdResolution), loc::Tr(kResolutionCaptions[ResolutionIndex()]));
+    SetWindowTextW(Control(kIdSaveSlot), loc::Tr(kSaveSlotCaptions[SaveSlotIndex()]));
+    if (g_capturing >= 0) SetWindowTextW(Control(kIdKeyBase + g_capturing), loc::Tr(L"press..."));
+    RefreshStatus();
+    RedrawWindow(g_window, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
 }
 
 LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
     switch (message) {
     case WM_ERASEBKGND:
+        // Everything is painted double-buffered in WM_PAINT, so normally nothing is erased here (no flicker). Until the first
+        // paint has happened, however, fill with the window colour so the very first frame is never the system default (white).
+        if (!g_firstPaintDone) {
+            RECT client{};
+            GetClientRect(window, &client);
+            ui::FillSolid(reinterpret_cast<HDC>(wParam), client, ui::kBackground);
+        }
         return 1;
     case WM_PAINT: {
         PAINTSTRUCT paint{};
@@ -1123,6 +1281,7 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM wParam, LPARA
         DeleteObject(bitmap);
         DeleteDC(memory);
         EndPaint(window, &paint);
+        g_firstPaintDone = true;
         return 0;
     }
     case WM_MEASUREITEM: {
@@ -1180,10 +1339,10 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM wParam, LPARA
     case WM_COMMAND: {
         const int id = LOWORD(wParam);
         const int code = HIWORD(wParam);
-        if (id >= kIdKeyBase && id < kIdKeyBase + 24 && code == BN_CLICKED) {
+        if (id >= kIdKeyBase && id < kIdKeyBase + 25 && code == BN_CLICKED) {
             if (g_capturing >= 0) SetWindowTextW(Control(kIdKeyBase + g_capturing), Widen(anyps4::PadKeyName_(g_settings.keys[static_cast<std::size_t>(g_capturing)]).c_str()).c_str());
             g_capturing = id - kIdKeyBase;
-            SetWindowTextW(Control(id), L"press...");
+            SetWindowTextW(Control(id), loc::Tr(L"press..."));
             SetFocus(window);
             return 0;
         }
@@ -1218,7 +1377,13 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM wParam, LPARA
         }
         if (id >= kIdLanguageBase && id < kIdLanguageBase + 2) {
             g_settings.language = kLanguageValues[id - kIdLanguageBase];
-            for (int k = 0; k < 2; ++k) InvalidateRect(Control(kIdLanguageBase + k), nullptr, FALSE);
+            ApplyLanguage();
+            PersistSettings();
+            return 0;
+        }
+        if (id >= kIdConfirmButtonBase && id < kIdConfirmButtonBase + 2) {
+            g_settings.confirmButton = kConfirmButtonValues[id - kIdConfirmButtonBase];
+            for (int k = 0; k < 2; ++k) InvalidateRect(Control(kIdConfirmButtonBase + k), nullptr, FALSE);
             PersistSettings();
             return 0;
         }
@@ -1236,7 +1401,7 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM wParam, LPARA
             ShowPage(kPageSettings);
             return 0;
         case kIdGameBrowse: {
-            const std::wstring folder = BrowseFolder(L"Folder of the game (contains eboot.bin)");
+            const std::wstring folder = BrowseFolder(loc::Tr(L"Folder of the game (contains eboot.bin)"));
             if (!folder.empty()) {
                 SetWindowTextW(Control(kIdGame), folder.c_str());
                 if (WindowText(Control(kIdInstallDir)).empty()) SetWindowTextW(Control(kIdInstallDir), SuggestInstallDirectory(folder).c_str());
@@ -1244,7 +1409,7 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM wParam, LPARA
             return 0;
         }
         case kIdInstallBrowse: {
-            const std::wstring folder = BrowseFolder(L"Install folder");
+            const std::wstring folder = BrowseFolder(loc::Tr(L"Game folder"));
             if (!folder.empty()) SetWindowTextW(Control(kIdInstallDir), folder.c_str());
             return 0;
         }
@@ -1312,9 +1477,9 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM wParam, LPARA
             g_settings.executable = FindExecutable();
             launcher::SaveSettings(g_settings);
             launcher::SavePadConfiguration(g_settings);
-            AppendLog(L"Install finished: " + g_settings.executable);
+            AppendLog(loc::Fmt(L"Install finished: {0}", {g_settings.executable}));
         } else {
-            AppendLog(L"Install failed with exit code " + std::to_wstring(exitCode));
+            AppendLog(loc::Fmt(L"Install failed with exit code {0}", {std::to_wstring(exitCode)}));
         }
         RefreshStatus();
         return 0;
@@ -1339,6 +1504,8 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM wParam, LPARA
 }  // namespace
 
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand) {
+    SetLauncherWorkingDirectory();
+
     int argumentCount = 0;
     LPWSTR* arguments = CommandLineToArgvW(GetCommandLineW(), &argumentCount);
     bool direct = false;
@@ -1356,8 +1523,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand) {
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     INITCOMMONCONTROLSEX controls{sizeof(INITCOMMONCONTROLSEX), ICC_BAR_CLASSES | ICC_STANDARD_CLASSES};
     InitCommonControlsEx(&controls);
-    ui::Init();
     g_settings = launcher::LoadSettings();
+    loc::SetLanguage(g_settings.language);
+    ui::Init();
     if (g_settings.fpsCap != 30) g_settings.fpsCap = 60;
     if (g_settings.presentMode != kPresentModes[1] && g_settings.presentMode != kPresentModes[2]) g_settings.presentMode = kPresentModes[0];
     g_cardBrush = CreateSolidBrush(ui::kCard);
@@ -1366,13 +1534,13 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand) {
     windowClass.lpfnWndProc = WindowProcedure;
     windowClass.hInstance = instance;
     windowClass.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-    windowClass.hbrBackground = nullptr;
+    windowClass.hbrBackground = CreateSolidBrush(ui::kBackground);
     windowClass.lpszClassName = L"AnyPS4Launcher";
     RegisterClassW(&windowClass);
     const DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
     RECT frame{0, 0, S(kClientWidth), S(kClientHeight)};
     AdjustWindowRect(&frame, style, FALSE);
-    g_window = CreateWindowExW(0, windowClass.lpszClassName, L"AnyPS4 Launcher", style, CW_USEDEFAULT, CW_USEDEFAULT, frame.right - frame.left, frame.bottom - frame.top,
+    g_window = CreateWindowExW(0, windowClass.lpszClassName, loc::Tr(L"Game Launcher"), style, CW_USEDEFAULT, CW_USEDEFAULT, frame.right - frame.left, frame.bottom - frame.top,
                                nullptr, nullptr, instance, nullptr);
     ui::StyleWindow(g_window);
     CreateControls();
@@ -1380,7 +1548,12 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand) {
     ShowPage(kPageHome);
     RefreshStatus();
     SetTimer(g_window, kTimerHover, 50, nullptr);
+    // Show the window cloaked, paint the whole thing (window, cards and every child control) synchronously, and only then
+    // reveal it, so the user never sees the half-painted first frame (white buttons).
+    ui::SetCloaked(g_window, true);
     ShowWindow(g_window, showCommand);
+    RedrawWindow(g_window, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW);
+    ui::SetCloaked(g_window, false);
     MSG message{};
     while (GetMessageW(&message, nullptr, 0, 0) > 0) {
         if (g_capturing >= 0 && (message.message == WM_KEYDOWN || message.message == WM_SYSKEYDOWN)) {

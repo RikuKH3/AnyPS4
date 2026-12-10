@@ -1,5 +1,7 @@
 #include "DiscordPresence.hpp"
 
+#include "Localization.hpp"
+
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
@@ -19,8 +21,22 @@ constexpr DWORD kReadyWaitMilliseconds = 6000;
 constexpr DWORD kPollMilliseconds = 400;
 constexpr std::uint32_t kMaxPayload = 1u << 16;
 
-constexpr const char* kDetails = "Playing The Witch and the Hundred Knight: Revival Edition";
-constexpr const char* kState = "AnyPS4 Runtime";
+// Shown to other Discord users; follows the launcher language.
+std::string Utf8Text(const wchar_t* text) {
+    const int length = WideCharToMultiByte(CP_UTF8, 0, text, -1, nullptr, 0, nullptr, nullptr);
+    if (length <= 1) return {};
+    std::string out(static_cast<std::size_t>(length - 1), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, text, -1, out.data(), length, nullptr, nullptr);
+    return out;
+}
+
+std::string Details() {
+    return Utf8Text(loc::Tr(L"Playing The Witch and the Hundred Knight: Revival Edition"));
+}
+
+std::string State() {
+    return Utf8Text(loc::Tr(L"The Witch and the Hundred Knight: Revival Edition"));
+}
 
 std::string Narrow(const std::wstring& text) {
     std::string out;
@@ -77,7 +93,7 @@ Read ReadFrame(HANDLE pipe, std::int32_t& opcode, std::string& payload) {
 std::string ActivityFrame(DWORD processId, std::int64_t start, int nonce, bool clear) {
     std::string json = "{\"cmd\":\"SET_ACTIVITY\",\"args\":{\"pid\":" + std::to_string(processId);
     if (!clear) {
-        json += std::string(",\"activity\":{\"details\":\"") + kDetails + "\",\"state\":\"" + kState + "\",\"timestamps\":{\"start\":" + std::to_string(start) + "}}";
+        json += std::string(",\"activity\":{\"details\":\"") + Details() + "\",\"state\":\"" + State() + "\",\"timestamps\":{\"start\":" + std::to_string(start) + "}}";
     }
     json += "},\"nonce\":\"" + std::to_string(nonce) + "\"}";
     return json;
@@ -86,7 +102,7 @@ std::string ActivityFrame(DWORD processId, std::int64_t start, int nonce, bool c
 void Run(std::wstring clientId, HANDLE process, HANDLE stop, LineSink log) {
     HANDLE pipe = OpenPipe();
     if (pipe == INVALID_HANDLE_VALUE) {
-        log(L"Discord Rich Presence: Discord is not running (no IPC pipe).");
+        log(loc::Tr(L"Discord Rich Presence: Discord is not running (no IPC pipe)."));
         CloseHandle(process);
         return;
     }
@@ -104,7 +120,7 @@ void Run(std::wstring clientId, HANDLE process, HANDLE stop, LineSink log) {
         }
     }
     if (!ready) {
-        log(L"Discord Rich Presence: Discord did not accept the application id; check it in Settings.");
+        log(loc::Tr(L"Discord Rich Presence: Discord did not accept the application id; check it in Settings."));
         CloseHandle(pipe);
         CloseHandle(process);
         return;
@@ -113,7 +129,7 @@ void Run(std::wstring clientId, HANDLE process, HANDLE stop, LineSink log) {
     const std::int64_t start = static_cast<std::int64_t>(std::time(nullptr));
     int nonce = 1;
     bool alive = WriteFrame(pipe, kOpFrame, ActivityFrame(processId, start, nonce++, false));
-    if (alive) log(L"Discord Rich Presence: showing the game with a session timer.");
+    if (alive) log(loc::Tr(L"Discord Rich Presence: showing the game with a session timer."));
     const HANDLE handles[2] = {process, stop};
     while (alive) {
         const DWORD wait = WaitForMultipleObjects(2, handles, FALSE, kPollMilliseconds);

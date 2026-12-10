@@ -36,9 +36,11 @@ git submodule update --init --recursive
 ## Commands
 
 ```sh
+set "SSL_CERT_FILE=C:\Program Files\Git\ucrt64\etc\ssl\certs\ca-bundle.crt"
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=gcc -DCMAKE_CXX_COMPILER=g++
 cmake --build build --parallel
 cmake --build build --target libs --parallel
+python tools\anyps4_install.py --game "E:\game_assets" --out "E:\out" --name witch --shadps4 E:\shadPS4 --toolchain-bin "C:\Program Files\Git\mingw64\bin" --retail-module C:\libSceNgs2.prx
 ```
 
 `libs` is a custom target: every library under [core/libs/prx](../../core/libs/prx) is built with

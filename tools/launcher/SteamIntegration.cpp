@@ -1,5 +1,7 @@
 #include "SteamIntegration.hpp"
 
+#include "Localization.hpp"
+
 #include <windows.h>
 #include <tlhelp32.h>
 
@@ -96,7 +98,7 @@ bool FindSteamUser(SteamUser& user, std::wstring& problem) {
     } else {
         std::wstring path;
         if (!ReadRegistryString(HKEY_CURRENT_USER, L"Software\\Valve\\Steam", L"SteamPath", path) || path.empty()) {
-            problem = L"Steam was not found: HKCU\\Software\\Valve\\Steam\\SteamPath is missing.";
+            problem = loc::Tr(L"Steam was not found: HKCU\\Software\\Valve\\Steam\\SteamPath is missing.");
             return false;
         }
         user.root = fs::path(path).lexically_normal();
@@ -104,7 +106,7 @@ bool FindSteamUser(SteamUser& user, std::wstring& problem) {
     std::error_code error;
     const fs::path userdata = user.root / L"userdata";
     if (!fs::is_directory(userdata, error)) {
-        problem = L"Steam has no userdata folder yet (" + userdata.wstring() + L"): sign in to Steam once and try again.";
+        problem = loc::Fmt(L"Steam has no userdata folder yet ({0}): sign in to Steam once and try again.", {userdata.wstring()});
         return false;
     }
     DWORD active = 0;
@@ -126,7 +128,7 @@ bool FindSteamUser(SteamUser& user, std::wstring& problem) {
         }
     }
     if (user.directory.empty()) {
-        problem = L"No Steam account folder in " + userdata.wstring() + L": sign in to Steam once and try again.";
+        problem = loc::Fmt(L"No Steam account folder in {0}: sign in to Steam once and try again.", {userdata.wstring()});
         return false;
     }
     return true;
@@ -438,17 +440,17 @@ void PlaceArtwork(const std::vector<fs::path>& artDirectories, const fs::path& g
         const Role& role = Roles()[index];
         const fs::path user = FindUserArt(artDirectories, role);
         if (!user.empty() && InstallUserArt(user, grid, appId, role)) {
-            sink(std::wstring(L"  ") + captions[index] + L": " + user.wstring());
+            sink(loc::Fmt(L"  {0}: {1}", {loc::Tr(captions[index]), user.wstring()}));
             continue;
         }
         if (auto image = generate(index)) {
             RemoveArtwork(grid, appId, role);
             if (SavePng(*image, grid / (std::to_wstring(appId) + role.suffix + L".png"))) {
-                sink(std::wstring(L"  ") + captions[index] + L": generated from sce_sys\\pic1.png");
+                sink(loc::Fmt(L"  {0}: generated from sce_sys\\pic1.png", {loc::Tr(captions[index])}));
                 continue;
             }
         }
-        sink(std::wstring(L"  ") + captions[index] + L": no image found (add one to a steam_art folder)");
+        sink(loc::Fmt(L"  {0}: no image found (add one to a steam_art folder)", {loc::Tr(captions[index])}));
     }
 }
 
@@ -479,7 +481,7 @@ SteamResult AddToSteam(const std::wstring& launcherPath, const std::wstring& ins
         return result;
     }
     if (!user.overridden && SteamRunning()) {
-        result.message = L"Steam is running. Close it completely (Steam menu > Exit) and press Add to Steam again: Steam rewrites its shortcuts when it closes.";
+        result.message = loc::Tr(L"Steam is running. Close it completely (Steam menu > Exit) and press Add to Steam again: Steam rewrites its shortcuts when it closes.");
         return result;
     }
     std::error_code error;
@@ -491,7 +493,7 @@ SteamResult AddToSteam(const std::wstring& launcherPath, const std::wstring& ins
     if (!existed || data.empty()) data = std::string("\0shortcuts\0\b\b", 13);
     Shortcuts parsed;
     if (!ParseShortcuts(data, parsed)) {
-        result.message = L"shortcuts.vdf has an unexpected layout; it was left untouched: " + vdf.wstring();
+        result.message = loc::Fmt(L"shortcuts.vdf has an unexpected layout; it was left untouched: {0}", {vdf.wstring()});
         return result;
     }
 
@@ -501,7 +503,7 @@ SteamResult AddToSteam(const std::wstring& launcherPath, const std::wstring& ins
     const auto found = std::find_if(parsed.entries.begin(), parsed.entries.end(), [](const Shortcut& s) { return Matches(s); });
     if (found != parsed.entries.end() && found->executable == executable && found->hasAppId) {
         result.appId = found->appId;
-        result.message = L"Already on Steam.";
+        result.message = loc::Tr(L"Already on Steam.");
     } else {
         result.appId = ShortcutAppId(executable, kTitle);
         int index = 0;
@@ -515,21 +517,21 @@ SteamResult AddToSteam(const std::wstring& launcherPath, const std::wstring& ins
             if (!fs::exists(backup, error)) fs::copy_file(vdf, backup, error);
         }
         if (!WriteFileAtomically(vdf, data)) {
-            result.message = L"Could not write " + vdf.wstring();
+            result.message = loc::Fmt(L"Could not write {0}", {vdf.wstring()});
             return result;
         }
         result.changed = true;
-        result.message = found != parsed.entries.end() ? L"Steam shortcut updated." : L"Added to Steam.";
+        result.message = loc::Tr(found != parsed.entries.end() ? L"Steam shortcut updated." : L"Added to Steam.");
     }
 
     std::vector<fs::path> artDirectories;
     for (const fs::path& base : {fs::path(installDirectory), fs::path(launcherPath).parent_path()}) {
         if (!base.empty()) artDirectories.push_back(base / L"steam_art");
     }
-    sink(L"Steam artwork for app " + std::to_wstring(result.appId) + L" in " + (user.directory / L"config" / L"grid").wstring() + L":");
+    sink(loc::Fmt(L"Steam artwork for app {0} in {1}:", {std::to_wstring(result.appId), (user.directory / L"config" / L"grid").wstring()}));
     PlaceArtwork(artDirectories, fs::path(gameDirectory), user.directory / L"config" / L"grid", result.appId, sink);
     result.ok = true;
-    result.message += L" Restart Steam to see \"" + std::wstring(kTitle, kTitle + std::strlen(kTitle)) + L"\" in your library.";
+    result.message += loc::Fmt(L" Restart Steam to see \"{0}\" in your library.", {std::wstring(kTitle, kTitle + std::strlen(kTitle))});
     return result;
 }
 

@@ -1,5 +1,7 @@
 #include "Ui.hpp"
 
+#include "Localization.hpp"
+
 #include <algorithm>
 #include <objidl.h>
 
@@ -38,6 +40,45 @@ HFONT MakeFont(int pixels, int weight, const wchar_t* face) {
                        DEFAULT_PITCH | FF_DONTCARE, face);
 }
 
+int CALLBACK FaceProbe(const LOGFONTW*, const TEXTMETRICW*, DWORD, LPARAM found) {
+    *reinterpret_cast<bool*>(found) = true;
+    return 0;
+}
+
+bool FaceInstalled(const wchar_t* face) {
+    LOGFONTW query{};
+    query.lfCharSet = DEFAULT_CHARSET;
+    wcsncpy_s(query.lfFaceName, face, _TRUNCATE);
+    bool found = false;
+    if (HDC screen = GetDC(nullptr)) {
+        EnumFontFamiliesExW(screen, &query, reinterpret_cast<FONTENUMPROCW>(FaceProbe), reinterpret_cast<LPARAM>(&found), 0);
+        ReleaseDC(nullptr, screen);
+    }
+    return found;
+}
+
+// Segoe UI has no Japanese glyphs; pick a Japanese UI face that is really installed.
+const wchar_t* UiFace() {
+    if (!loc::IsJapanese()) return L"Segoe UI";
+    static const wchar_t* const candidates[] = {L"Yu Gothic UI", L"Meiryo UI", L"MS UI Gothic"};
+    for (const wchar_t* face : candidates) {
+        if (FaceInstalled(face)) return face;
+    }
+    return L"Segoe UI";
+}
+
+void CreateFonts() {
+    const wchar_t* face = UiFace();
+    g_fonts[kFontTitle] = MakeFont(30, FW_SEMIBOLD, face);
+    g_fonts[kFontSubtitle] = MakeFont(13, FW_NORMAL, face);
+    g_fonts[kFontBody] = MakeFont(14, FW_NORMAL, face);
+    g_fonts[kFontSmall] = MakeFont(13, FW_NORMAL, face);
+    g_fonts[kFontCardTitle] = MakeFont(12, FW_BOLD, face);
+    g_fonts[kFontButton] = MakeFont(14, FW_SEMIBOLD, face);
+    g_fonts[kFontPlay] = MakeFont(24, FW_BOLD, face);
+    g_fonts[kFontMono] = MakeFont(13, FW_NORMAL, L"Consolas");
+}
+
 }  // namespace
 
 void Init() {
@@ -51,14 +92,15 @@ void Init() {
     }
     Gdiplus::GdiplusStartupInput input;
     Gdiplus::GdiplusStartup(&g_gdiplusToken, &input, nullptr);
-    g_fonts[kFontTitle] = MakeFont(30, FW_SEMIBOLD, L"Segoe UI");
-    g_fonts[kFontSubtitle] = MakeFont(13, FW_NORMAL, L"Segoe UI");
-    g_fonts[kFontBody] = MakeFont(14, FW_NORMAL, L"Segoe UI");
-    g_fonts[kFontSmall] = MakeFont(13, FW_NORMAL, L"Segoe UI");
-    g_fonts[kFontCardTitle] = MakeFont(12, FW_BOLD, L"Segoe UI");
-    g_fonts[kFontButton] = MakeFont(14, FW_SEMIBOLD, L"Segoe UI");
-    g_fonts[kFontPlay] = MakeFont(24, FW_BOLD, L"Segoe UI");
-    g_fonts[kFontMono] = MakeFont(13, FW_NORMAL, L"Consolas");
+    CreateFonts();
+}
+
+void ReloadFonts() {
+    for (HFONT& font : g_fonts) {
+        if (font) DeleteObject(font);
+        font = nullptr;
+    }
+    CreateFonts();
 }
 
 void Shutdown() {
@@ -216,6 +258,23 @@ void StyleWindow(HWND window) {
         setAttribute(window, 35, &caption, sizeof caption);
         const COLORREF text = kText;
         setAttribute(window, 36, &text, sizeof text);
+    }
+    FreeLibrary(dwm);
+}
+
+void SetCloaked(HWND window, bool cloaked) {
+    HMODULE dwm = LoadLibraryW(L"dwmapi.dll");
+    if (!dwm) return;
+    using SetAttribute = HRESULT(WINAPI*)(HWND, DWORD, LPCVOID, DWORD);
+    if (auto setAttribute = reinterpret_cast<SetAttribute>(reinterpret_cast<void*>(GetProcAddress(dwm, "DwmSetWindowAttribute")))) {
+        if (!cloaked) {
+            // GDI output is batched and DWM composes asynchronously: make sure the finished frame is what gets revealed.
+            GdiFlush();
+            using Flush = HRESULT(WINAPI*)();
+            if (auto flush = reinterpret_cast<Flush>(reinterpret_cast<void*>(GetProcAddress(dwm, "DwmFlush")))) flush();
+        }
+        const BOOL value = cloaked ? TRUE : FALSE;
+        setAttribute(window, 13 /* DWMWA_CLOAK */, &value, sizeof value);
     }
     FreeLibrary(dwm);
 }

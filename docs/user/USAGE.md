@@ -20,7 +20,20 @@ The installer can also be run by hand:
 python tools/anyps4_install.py --game <game folder> --out <install folder> --shadps4 <shadPS4 checkout> --toolchain-bin <mingw64/bin>
 ```
 
-`--skip-build` only relinks and regenerates, and reuses the libraries already in `<install>/libs`. Build requirements are in the [build instructions](../dev/BUILD.md).
+`--skip-build` only relinks and regenerates, and reuses the libraries already in `<install>/libs`.
+
+### Using modules dumped from a console
+
+`--retail-module <file>` (repeatable; `--retail-ngs2` is the same option; the `ANYPS4_RETAIL_MODULES` environment variable takes a list separated like `PATH`) makes the installer use a module dumped from a console, as a decrypted ELF (not a SELF or SPRX container), instead of the library built from source. The file name is the module name: `libSceNgs2.prx`, `libSceAjm.prx` and `libSceLibcInternal.prx` replace the NGS2 built from `3rdparty/shadps4-ngs2` and the generated `libSceAjm` and `libSceLibcInternal` stubs.
+
+```sh
+python tools/anyps4_install.py --game <game folder> --out <install folder> \
+    --retail-module <dump>/libSceNgs2.prx --retail-module <dump>/libSceAjm.prx --retail-module <dump>/libSceLibcInternal.prx ...
+```
+
+The relinker converts each module to `<install>/libs/<name>.prx.guest.prx`, which the executable loads from there; the game folder is not touched and no library of that name is generated or built. The `.guest.prx` name is how the runtime recognises a converted module (module info and memory accounting depend on it), and a request for `libs/<name>.prx` is served by it. The relinker must be built from the same checkout. Without `libSceLibcInternal` among the modules, its imports are served from `libc.prx`.
+
+The libraries of every installed title are regenerated with this choice; install a title without the option to go back to the built-in libraries.
 
 The executable can be started directly, but then its output goes nowhere. To keep a log, start it from a terminal in the install folder:
 
@@ -90,7 +103,7 @@ libs/
 app0/                     directory junction to the game folder
 anyps4/
     pad.ini               keyboard mapping
-    log/, audio_dumps/    diagnostics (created when used)
+    log/, audio_dumps/    diagnostics (created only when Diagnostics is on or a dump is requested)
 savedata/
     slot_1/ ... slot_5/   one set of saves per slot (slot_1 holds the saves of installs made before slots)
 ```
@@ -118,6 +131,7 @@ The executable, registry, icon and desktop entry output files must not refer to 
 | `--windows-gui`            | Select the Windows GUI subsystem instead of the console subsystem. Requires `--windows`.                                                                              |
 | `--registry`               | Write `<output-stem>.registry.json` beside the executable, and `<output-stem>.<module>.registry.json` for each converted bundled module. The installer needs it.     |
 | `--sce-module-path <path>` | Parent of the module directories. Default: the input's parent directory.                                                                                              |
+| `--guest-dir <dir>`        | Write the converted bundled modules to `<dir>` beside the output (a plain relative directory) instead of mirroring the game folder under `app0/`. Requires `--windows`; the installer uses `libs` for the modules it was given with `--retail-module`. |
 | `--rpath <path>`           | Library search path; on Windows a nonempty ASCII path, with `$ORIGIN` meaning the executable directory. Default `$ORIGIN/libs`.                                       |
 | `--autorun`                | Run the output after conversion, print its exit code, and wait for Enter.                                                                                             |
 | `unused-filter=0\|1\|2`    | Filter unused imports (`0` keeps all, the default). Written without `--`, at most once.                                                                              |
@@ -131,7 +145,8 @@ Unsupported or unexpected states strictly throw `std::runtime_error`. `what()` i
 - `ORBIS_AUDIO_DUMP=<folder>` writes WAV files of every audio port and of the final mix (`ORBIS_AUDIO_DUMP_START` and `ORBIS_AUDIO_DUMP_SECONDS` choose the window).
 - A circular audio recorder keeps the last 30 s of port 2 and of the final mix. Creating or touching `dump_now.txt` in the working directory writes them to `anyps4/audio_dumps/flight-<stamp>/`, with `audio_levels.txt` and `ngs2_state.txt` (every NGS2 rack and voice). `ORBIS_AUDIO_RING=0` turns it off.
 - `ORBIS_GNM_LOG=info` (or `debug`, `trace`) raises the renderer and NGS2 log level; the default is warnings and errors.
-- The launcher's **Diagnostics** option turns on `info` logging, which writes to disk on the game thread and slows the game, more the longer the session; leave it off to play. At `info` level the renderer also logs, every 600 flips, the average and maximum milliseconds spent in frame, acquire, submit, present and the pacing sleep (`flip timing up to #N`), which tells a slow frame in the game thread from one spent presenting. The depth-overlap messages of the texture cache are `debug` level.
+- `ORBIS_LOG=off` (or `0`) switches all logging off: the libraries do not format their own lines and the renderer and NGS2 log nothing. `ORBIS_GNM_LOG=off` does the same for the renderer and NGS2 only.
+- The launcher's **Diagnostics** option turns on `info` logging into `anyps4/log/session-<time>.log`, which writes to disk on the game thread and slows the game, more the longer the session. With the option off, nothing is logged at all: no log file is created, no console window appears, the game's output is discarded and the log switches above are set to `off`, so not even warnings and errors are recorded. Turn it on to get a log for a bug report. At `info` level the renderer also logs, every 600 flips, the average and maximum milliseconds spent in frame, acquire, submit, present and the pacing sleep (`flip timing up to #N`), which tells a slow frame in the game thread from one spent presenting. The depth-overlap messages of the texture cache are `debug` level.
 - [tools/import_audit.py](../../tools/import_audit.py) lists the system functions a converted game imports and whether the built libraries provide them, before the game is launched (needs Python 3 only):
 
 ```sh

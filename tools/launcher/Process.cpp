@@ -1,5 +1,7 @@
 #include "Process.hpp"
 
+#include "Localization.hpp"
+
 #include <string>
 #include <vector>
 
@@ -51,7 +53,7 @@ bool RunCaptured(const std::wstring& commandLine, const std::wstring& workingDir
     CloseHandle(writeEnd);
     if (!started) {
         CloseHandle(readEnd);
-        sink(L"error: could not start " + commandLine);
+        sink(loc::Fmt(L"error: could not start {0}", {commandLine}));
         return false;
     }
     std::string pending;
@@ -87,9 +89,12 @@ bool StartDetached(const std::wstring& executable, const std::wstring& workingDi
     startup.cb = sizeof startup;
     HANDLE log = INVALID_HANDLE_VALUE;
     BOOL inherit = FALSE;
-    if (!logFile.empty()) {
+    {
+        // An empty log file name means no logging at all: the game's output goes to the NUL device, so nothing is
+        // written to disk and no console window appears.
         SECURITY_ATTRIBUTES attributes{sizeof(SECURITY_ATTRIBUTES), nullptr, TRUE};
-        log = CreateFileW(logFile.c_str(), GENERIC_WRITE, FILE_SHARE_READ, &attributes, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        log = logFile.empty() ? CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_WRITE, &attributes, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr)
+                              : CreateFileW(logFile.c_str(), GENERIC_WRITE, FILE_SHARE_READ, &attributes, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
         if (log != INVALID_HANDLE_VALUE) {
             startup.dwFlags = STARTF_USESTDHANDLES;
             startup.hStdOutput = log;
@@ -104,7 +109,7 @@ bool StartDetached(const std::wstring& executable, const std::wstring& workingDi
                                         nullptr, workingDirectory.c_str(), &startup, &process);
     if (log != INVALID_HANDLE_VALUE) CloseHandle(log);
     if (!started) {
-        error = L"CreateProcess failed with code " + std::to_wstring(GetLastError());
+        error = loc::Fmt(L"CreateProcess failed with code {0}", {std::to_wstring(GetLastError())});
         return false;
     }
     if (processOut) *processOut = process.hProcess;

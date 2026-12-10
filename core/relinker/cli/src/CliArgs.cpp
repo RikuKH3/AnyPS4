@@ -8,7 +8,7 @@
 namespace Cli {
 
 const char* Usage() {
-    return "Usage: relinker [--help] [--windows | --macos] [--windows-diagnostics] [--windows-gui] [--skip-syscall-check | --trap-sdk-syscall-stubs] [--skip-sce-module | --sce-module-path <path>] [--exclude-sce-module <file>]... [--module-dir <dir>]... [--to-intel] [--to-rosetta] [unused-filter=0|1|2] [--registry] [--rpath <path>] [--lazy-binding] [--autorun] <input.elf> <output.elf>\n"
+    return "Usage: relinker [--help] [--windows | --macos] [--windows-diagnostics] [--windows-gui] [--skip-syscall-check | --trap-sdk-syscall-stubs] [--skip-sce-module | --sce-module-path <path>] [--exclude-sce-module <file>]... [--module-dir <dir>]... [--guest-dir <dir>] [--to-intel] [--to-rosetta] [unused-filter=0|1|2] [--registry] [--rpath <path>] [--lazy-binding] [--autorun] <input.elf> <output.elf>\n"
            "Example: relinker input.elf output.elf";
 }
 
@@ -40,6 +40,10 @@ Args ParseArgs(int argc, char* argv[]) {
             if (i + 1 >= argc)
                 throw std::runtime_error("--module-dir requires a directory");
             args.moduleDirectories.push_back(argv[++i]);
+        } else if (arg == "--guest-dir") {
+            if (i + 1 >= argc)
+                throw std::runtime_error("--guest-dir requires a directory");
+            args.guestDirectory = argv[++i];
         } else if (arg == "--to-intel") {
             args.toIntel = true;
         } else if (arg == "--to-rosetta") {
@@ -89,6 +93,16 @@ Args ParseArgs(int argc, char* argv[]) {
 
     if (args.skipSceModule && !args.moduleDirectories.empty())
         throw std::runtime_error("--module-dir conflicts with --skip-sce-module");
+
+    if (!args.guestDirectory.empty()) {
+        const std::string& dir = args.guestDirectory;
+        if (!args.toWindows)
+            throw std::runtime_error("--guest-dir needs --windows");
+        if (args.skipSceModule)
+            throw std::runtime_error("--guest-dir conflicts with --skip-sce-module");
+        if (dir.front() == '/' || dir.front() == '\\' || dir.find(':') != std::string::npos || dir.find("..") != std::string::npos)
+            throw std::runtime_error("--guest-dir must be a plain relative directory beside the output");
+    }
 
     if (args.toWindows && args.toMacos)
         throw std::runtime_error("--windows conflicts with --macos");

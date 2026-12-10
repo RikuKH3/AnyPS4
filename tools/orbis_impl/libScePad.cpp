@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -121,7 +122,7 @@ enum Button : u32 {
 bool open = false;
 
 struct Mapping {
-    std::array<int, 24> keys{};
+    std::array<int, 25> keys{};
     bool xinput = true;
     bool loaded = false;
 };
@@ -147,8 +148,7 @@ void LoadMapping() {
     const char* configured = std::getenv("ORBIS_PAD_CONFIG");
     const std::string path = configured != nullptr ? std::string(configured) : ExecutableDirectory() + "\\anyps4\\pad.ini";
     if (GetFileAttributesA(path.c_str()) == INVALID_FILE_ATTRIBUTES) {
-        std::fprintf(stderr, "[Pad] no %s: default keyboard mapping, XInput on\n", path.c_str());
-        std::fflush(stderr);
+        ORBIS_LOG_STDERR("[Pad] no %s: default keyboard mapping, XInput on\n", path.c_str());
         return;
     }
     char value[64];
@@ -159,11 +159,15 @@ void LoadMapping() {
     mapping.xinput = GetPrivateProfileIntA("pad", "xinput", 1, path.c_str()) != 0;
     std::string summary;
     for (std::size_t k = 0; k < count && k < mapping.keys.size(); ++k) summary += std::string(k == 0 ? "" : ", ") + bindings[k].setting + "=" + anyps4::PadKeyName_(mapping.keys[k]);
-    std::fprintf(stderr, "[Pad] mapping from %s: %s; XInput %s\n", path.c_str(), summary.c_str(), mapping.xinput ? "on" : "off");
-    std::fflush(stderr);
+    ORBIS_LOG_STDERR("[Pad] mapping from %s: %s; XInput %s\n", path.c_str(), summary.c_str(), mapping.xinput ? "on" : "off");
 }
 
-bool ReadXInput(PadData* data, u32& buttons) {
+constexpr u16 kTouchpadLeftX = 480;
+constexpr u16 kTouchpadRightX = 1440;
+constexpr u16 kTouchpadButtonY = 470;
+constexpr u16 kTouchpadMovementX = 2;
+
+bool ReadXInput(PadData* data, u32& buttons, u16& touchpadX) {
     if (!mapping.xinput) return false;
     const auto now = std::chrono::steady_clock::now();
     if (!xinputConnected && now - xinputChecked < std::chrono::seconds(2)) return false;
@@ -172,8 +176,7 @@ bool ReadXInput(PadData* data, u32& buttons) {
     xinputChecked = now;
     const bool connected = result == ERROR_SUCCESS;
     if (connected != xinputConnected) {
-        std::fprintf(stderr, "[Pad] XInput gamepad %s\n", connected ? "connected" : "disconnected");
-        std::fflush(stderr);
+        ORBIS_LOG_STDERR("[Pad] XInput gamepad %s\n", connected ? "connected" : "disconnected");
         xinputConnected = connected;
     }
     if (!connected) return false;
@@ -191,7 +194,12 @@ bool ReadXInput(PadData* data, u32& buttons) {
     if (w & XINPUT_GAMEPAD_LEFT_THUMB) buttons |= kL3;
     if (w & XINPUT_GAMEPAD_RIGHT_THUMB) buttons |= kR3;
     if (w & XINPUT_GAMEPAD_START) buttons |= kOptions;
-    if (w & XINPUT_GAMEPAD_BACK) buttons |= kTouchPad;
+    if (w & XINPUT_GAMEPAD_BACK) {
+        buttons |= kTouchPad;
+        touchpadX = (w & XINPUT_GAMEPAD_B)
+            ? kTouchpadRightX
+            : kTouchpadLeftX;
+    }
     if (state.Gamepad.bLeftTrigger > 30) buttons |= kL2;
     if (state.Gamepad.bRightTrigger > 30) buttons |= kR2;
     auto axis = [](SHORT value) {
@@ -227,8 +235,27 @@ struct ScriptedState {
 std::vector<ScriptedPress> script;
 bool scriptLoaded = false;
 std::chrono::steady_clock::time_point firstRead{};
-u32 lastButtons = 0;
 std::uint64_t readCount = 0;
+
+// XInput Back alone selects X=480; B + Back selects X=1440.
+// The first report establishes contact; the next moves the finger by two pixels
+// while pressing the touchpad button. This small movement is required by the game
+// to recognize the emulated press. The button is released before contact ends.
+// Touch IDs remain stable for the entire contact and wrap from 127 to 1.
+
+enum class TouchpadPhase : u8 {
+    Idle,
+    ContactPriming,
+    ButtonDown,
+    ReleaseAfterShortTap,
+    ReleasePending,
+};
+TouchpadPhase touchpadPhase = TouchpadPhase::Idle;
+u8 nextTouchId = 1;
+u8 touchpadButtonTouchId = 0;
+u16 touchpadButtonTouchX = 0;
+u16 touchpadButtonTouchY = 0;
+std::chrono::steady_clock::time_point touchpadButtonTouchStart{};
 
 void LoadScript() {
     if (scriptLoaded) return;
@@ -246,8 +273,7 @@ void LoadScript() {
         if (fields < 3) continue;
         script.push_back({start, static_cast<u32>(std::strtoul(buttons, nullptr, 0)), duration, lx, ly, rx, ry});
     }
-    std::fprintf(stderr, "[Pad] scripted input: %zu presses from %s\n", script.size(), path);
-    std::fflush(stderr);
+    ORBIS_LOG_STDERR("[Pad] scripted input: %zu presses from %s\n", script.size(), path);
 }
 
 ScriptedState Scripted(std::uint64_t elapsedMs) {
@@ -306,8 +332,7 @@ ORBIS_SYSV_ABI s32 orbis_scePadInit() {
 ORBIS_SYSV_ABI s32 orbis_scePadOpen(s32 userId, s32 type, s32 index, const void*) {
     Trace("scePadOpen", "xk0AcarP3V4");
     if (type != 0 && type != 1) return kErrorInvalidArg;
-    std::fprintf(stderr, "[Pad] scePadOpen(user %d, type %d, index %d) -> handle %d\n", userId, type, index, kHandle);
-    std::fflush(stderr);
+    ORBIS_LOG_STDERR("[Pad] scePadOpen(user %d, type %d, index %d) -> handle %d\n", userId, type, index, kHandle);
     LoadMapping();
     open = true;
     return kHandle;
@@ -342,12 +367,17 @@ ORBIS_SYSV_ABI s32 orbis_scePadReadState(s32 handle, PadData* data) {
     if (Down(Key(12))) buttons |= kL3;
     if (Down(Key(13))) buttons |= kR3;
     if (Down(Key(14))) buttons |= kOptions;
-    if (Down(Key(15))) buttons |= kTouchPad;
+    const bool touchpadLeftKeyDown = Down(Key(15));
+    const bool touchpadRightKeyDown = Down(Key(24));
+    if (touchpadLeftKeyDown || touchpadRightKeyDown) buttons |= kTouchPad;
+    u16 requestedTouchpadX = touchpadRightKeyDown && !touchpadLeftKeyDown
+        ? kTouchpadRightX
+        : kTouchpadLeftX;
     data->leftStick = {Axis(Key(18), Key(19)), Axis(Key(16), Key(17))};
     data->rightStick = {Axis(Key(22), Key(23)), Axis(Key(20), Key(21))};
     data->analogButtons.l2 = Down(Key(10)) ? 255 : 0;
     data->analogButtons.r2 = Down(Key(11)) ? 255 : 0;
-    ReadXInput(data, buttons);
+    ReadXInput(data, buttons, requestedTouchpadX);
     LoadScript();
     static const bool scriptOnly = std::getenv("ORBIS_PAD_SCRIPT_ONLY") != nullptr;
     if (scriptOnly && !script.empty()) {
@@ -366,13 +396,97 @@ ORBIS_SYSV_ABI s32 orbis_scePadReadState(s32 handle, PadData* data) {
     if (scripted.ly >= 0) data->leftStick.y = static_cast<u8>(scripted.ly);
     if (scripted.rx >= 0) data->rightStick.x = static_cast<u8>(scripted.rx);
     if (scripted.ry >= 0) data->rightStick.y = static_cast<u8>(scripted.ry);
-    if (buttons != lastButtons) {
-        std::fprintf(stderr, "[Pad] t=%llu ms buttons %#x -> %#x (read #%llu)\n", static_cast<unsigned long long>(elapsedMs), lastButtons, buttons,
-                     static_cast<unsigned long long>(readCount));
-        std::fflush(stderr);
-        lastButtons = buttons;
+    const bool touchpadButtonDown = (buttons & kTouchPad) != 0;
+    bool reportTouchpadButtonDown = false;
+    bool touchContactActive = touchpadPhase != TouchpadPhase::Idle;
+
+    switch (touchpadPhase) {
+    case TouchpadPhase::Idle:
+        if (touchpadButtonDown) {
+            touchpadPhase = TouchpadPhase::ContactPriming;
+            touchpadButtonTouchId = nextTouchId;
+            nextTouchId = nextTouchId == 127 ? 1 : static_cast<u8>(nextTouchId + 1);
+            touchpadButtonTouchX = requestedTouchpadX;
+            touchpadButtonTouchY = kTouchpadButtonY;
+            touchpadButtonTouchStart = now;
+            touchContactActive = true;
+        }
+        break;
+
+    case TouchpadPhase::ContactPriming:
+        if (touchpadButtonDown) {
+            // The previous read exposed the contact. Move it slightly as the
+            // touchpad button is pressed so the game recognizes the gesture.
+            touchpadButtonTouchX = static_cast<u16>(touchpadButtonTouchX + kTouchpadMovementX);
+            touchpadPhase = TouchpadPhase::ButtonDown;
+            reportTouchpadButtonDown = true;
+        } else {
+            // A very short physical tap may end before the next read. It has
+            // nevertheless had one contact-only report, so emit one click
+            // report now rather than dropping the tap entirely.
+            touchpadButtonTouchX = static_cast<u16>(touchpadButtonTouchX + kTouchpadMovementX);
+            touchpadPhase = TouchpadPhase::ReleaseAfterShortTap;
+            reportTouchpadButtonDown = true;
+        }
+        break;
+
+    case TouchpadPhase::ButtonDown:
+        if (touchpadButtonDown) {
+            reportTouchpadButtonDown = true;
+        } else {
+            // Clear the button first; keep the finger down for this report.
+            touchpadPhase = TouchpadPhase::ReleasePending;
+        }
+        break;
+
+    case TouchpadPhase::ReleaseAfterShortTap:
+        // The short-tap click was reported on the preceding read. Clear its
+        // button bit now, while retaining the contact for the release report.
+        touchpadPhase = TouchpadPhase::ReleasePending;
+        break;
+
+    case TouchpadPhase::ReleasePending:
+        if (touchpadButtonDown) {
+            // A new press arrived while the previous contact was being lifted.
+            // Start a fresh contact and prime it before reporting its click.
+            touchpadPhase = TouchpadPhase::ContactPriming;
+            touchpadButtonTouchId = nextTouchId;
+            nextTouchId = nextTouchId == 127 ? 1 : static_cast<u8>(nextTouchId + 1);
+            touchpadButtonTouchX = requestedTouchpadX;
+            touchpadButtonTouchY = kTouchpadButtonY;
+            touchpadButtonTouchStart = now;
+            touchContactActive = true;
+        } else {
+            touchpadPhase = TouchpadPhase::Idle;
+            touchContactActive = false;
+        }
+        break;
     }
+
+    // The guest sees the touchpad button only after a contact-only report.
+    // Other button bits are passed through unchanged.
+    if (reportTouchpadButtonDown) buttons |= kTouchPad;
+    else buttons &= ~kTouchPad;
+
     data->buttons = buttons;
+
+    // Keep the last contact's coordinates and ID in the report after release;
+    // touchNum determines whether the contact is currently active.
+    data->touchData.touchNum = touchContactActive ? 1 : 0;
+    data->touchData.touch[0].x = touchpadButtonTouchX;
+    data->touchData.touch[0].y = touchpadButtonTouchY;
+    data->touchData.touch[0].id = touchpadButtonTouchId;
+    if (touchContactActive) {
+        // sceKernelGetProcessTime() used by the original implementation is
+        // expressed in microseconds; use the same unit here.
+        const auto heldUs = std::chrono::duration_cast<std::chrono::microseconds>(
+            now - touchpadButtonTouchStart).count();
+        data->touchData.timeSinceTouchHeldDown = static_cast<u32>(
+            std::clamp<std::int64_t>(heldUs, 0, UINT32_MAX));
+    } else {
+        data->touchData.timeSinceTouchHeldDown = 0;
+    }
+
     data->orientation = {0.0f, 0.0f, 0.0f, 1.0f};
     data->acceleration = {0.0f, 1.0f, 0.0f};
     data->connected = true;
@@ -388,7 +502,7 @@ ORBIS_SYSV_ABI s32 orbis_scePadGetControllerInformation(s32 handle, ControllerIn
     std::memset(info, 0, sizeof *info);
     info->pixelDensity = 1.0f;
     info->resolution.x = 1920;
-    info->resolution.y = 943;
+    info->resolution.y = 942;
     info->deadZoneLeft = 13;
     info->deadZoneRight = 13;
     info->connectionType = 0;

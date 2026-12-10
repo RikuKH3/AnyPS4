@@ -91,7 +91,9 @@ std::set<Domain::VirtualAddress> CodeInstructionCollector::Collect(const std::ve
     };
     CodeLayout layout;
     if (sceBase) {
-        layout = AnalyzeCodeLayout(bytes, originalHeaders, value(3, 0x61000027).value_or(0), value(2, 0x6100002d).value_or(0));
+        // Only a shared module (ET_DYN or the console's module type) may keep its PLT away from the end of the code.
+        const auto elfType = Io::ReadU16(bytes, 16);
+        layout = AnalyzeCodeLayout(bytes, originalHeaders, value(3, 0x61000027).value_or(0), value(2, 0x6100002d).value_or(0), elfType != 3 && elfType != 0xfe18);
         headers = layout.Headers;
     }
     std::set<std::uint64_t> roots;

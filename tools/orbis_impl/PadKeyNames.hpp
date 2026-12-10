@@ -68,9 +68,10 @@ inline const PadBinding* PadBindings(std::size_t& count) {
         {"cross", "Cross", 'Z'}, {"circle", "Circle", 'X'}, {"square", "Square", 'C'}, {"triangle", "Triangle", 'V'},
         {"up", "D-pad up", VK_UP}, {"down", "D-pad down", VK_DOWN}, {"left", "D-pad left", VK_LEFT}, {"right", "D-pad right", VK_RIGHT},
         {"l1", "L1", 'Q'}, {"r1", "R1", 'E'}, {"l2", "L2", '1'}, {"r2", "R2", '3'}, {"l3", "L3", 'F'}, {"r3", "R3", 'G'},
-        {"options", "OPTIONS", VK_RETURN}, {"touchpad", "Touch pad", 'T'},
+        {"options", "OPTIONS", VK_RETURN}, {"touchpad", "Touch pad (left side)", 'T'},
         {"ls_up", "Left stick up", 'W'}, {"ls_down", "Left stick down", 'S'}, {"ls_left", "Left stick left", 'A'}, {"ls_right", "Left stick right", 'D'},
         {"rs_up", "Right stick up", 'I'}, {"rs_down", "Right stick down", 'K'}, {"rs_left", "Right stick left", 'J'}, {"rs_right", "Right stick right", 'L'},
+        {"touchpad_right", "Touch pad (right side)", 'H'},
     };
     count = sizeof bindings / sizeof bindings[0];
     return bindings;
