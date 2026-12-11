@@ -1,10 +1,13 @@
 #include <common/OrbisHle.hpp>
 #include "../../3rdparty/shadps4-ngs2/shims/AnyPS4LiveSave.hpp"
+#include "SaveSlotPicker.hpp"
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <string>
 
 namespace {
 
@@ -36,11 +39,6 @@ constexpr u32 kDispTypeSave = 1;
 constexpr s32 kResultOk = 0;
 constexpr s32 kResultUserCanceled = 1;
 constexpr int kSaveSlotCount = 5;
-constexpr ULONGLONG kPromptAnswerMilliseconds = 2000;
-constexpr std::int32_t kPromptIdle = 0;
-constexpr std::int32_t kPromptAsked = 1;
-constexpr std::int32_t kPromptShown = 2;
-constexpr std::int32_t kPromptAnswered = 3;
 
 struct DirName {
     char data[32];
@@ -138,7 +136,6 @@ u32 updatesSinceOpen = 0;
 u32 progressValue = 0;
 bool prompting = false;
 bool canceled = false;
-ULONGLONG promptAskedAt = 0;
 
 void Trace(const char* function, const char* nid) {
     static std::uint64_t calls = 0;
@@ -155,14 +152,12 @@ anyps4::LiveSaveBlock* PromptBlock() {
     return anyps4::LiveSaveBlockOfThisProcess(slot >= 1 && slot <= kSaveSlotCount ? slot : 1);
 }
 
-bool LauncherAlive(const anyps4::LiveSaveBlock& block) {
-    const auto pid = static_cast<DWORD>(block.launcherPid.load());
-    if (pid == 0) return false;
-    HANDLE process = OpenProcess(SYNCHRONIZE, FALSE, pid);
-    if (process == nullptr) return false;
-    const bool alive = WaitForSingleObject(process, 0) == WAIT_TIMEOUT;
-    CloseHandle(process);
-    return alive;
+// The slot picker lives in this process (SaveSlotPicker.hpp) and does not need the launcher. Its list comes from the savedata folder next to the game exe.
+std::wstring SaveDataRoot() {
+    wchar_t path[MAX_PATH * 2];
+    const DWORD length = GetModuleFileNameW(nullptr, path, static_cast<DWORD>(sizeof path / sizeof path[0]));
+    if (length == 0 || length >= sizeof path / sizeof path[0]) return L"savedata";
+    return (std::filesystem::path(std::wstring(path, length)).parent_path() / L"savedata").wstring();
 }
 
 bool StartSlotPrompt() {
@@ -170,17 +165,15 @@ bool StartSlotPrompt() {
     if (enabled == nullptr || enabled[0] != '1') return false;
     anyps4::LiveSaveBlock* block = PromptBlock();
     if (block == nullptr) return false;
-    AllowSetForegroundWindow(ASFW_ANY);
-    block->promptChoice.store(0);
-    block->promptState.store(kPromptAsked);
-    promptAskedAt = GetTickCount64();
+    if (!anyps4::slotpicker::Start(block->activeSlot.load(), SaveDataRoot())) {
+        Log("could not start the slot picker: saving in the current slot");
+        return false;
+    }
     prompting = true;
     return true;
 }
 
 void DropSlotPrompt(const char* reason) {
-    anyps4::LiveSaveBlock* block = PromptBlock();
-    if (block != nullptr) block->promptState.store(kPromptIdle);
     prompting = false;
     answersItself = true;
     char text[160];
@@ -189,35 +182,21 @@ void DropSlotPrompt(const char* reason) {
 }
 
 void PollSlotPrompt() {
+    int choice = 0;
+    if (!anyps4::slotpicker::Poll(choice)) return;
     anyps4::LiveSaveBlock* block = PromptBlock();
-    if (block == nullptr) {
-        DropSlotPrompt("no live save block");
+    if (choice < 0 || block == nullptr) {
+        DropSlotPrompt("the slot picker could not open");
         return;
     }
-    switch (block->promptState.load()) {
-    case kPromptAsked:
-        if (GetTickCount64() - promptAskedAt > kPromptAnswerMilliseconds) DropSlotPrompt("the launcher did not answer the slot question");
-        break;
-    case kPromptShown:
-        if (!LauncherAlive(*block)) DropSlotPrompt("the launcher closed while asking for a slot");
-        break;
-    case kPromptAnswered: {
-        const int choice = block->promptChoice.load();
-        block->promptState.store(kPromptIdle);
-        prompting = false;
-        canceled = choice < 1 || choice > kSaveSlotCount;
-        if (!canceled) block->requestedSlot.store(choice);
-        status = kStatusFinished;
-        char text[120];
-        if (canceled) std::snprintf(text, sizeof text, "finished: the save was canceled in the slot question");
-        else std::snprintf(text, sizeof text, "finished: save slot %d chosen", choice);
-        Log(text);
-        break;
-    }
-    default:
-        DropSlotPrompt("the slot question was withdrawn");
-        break;
-    }
+    prompting = false;
+    canceled = choice < 1 || choice > kSaveSlotCount;
+    if (!canceled) block->requestedSlot.store(choice);
+    status = kStatusFinished;
+    char text[120];
+    if (canceled) std::snprintf(text, sizeof text, "finished: the save was canceled in the slot question");
+    else std::snprintf(text, sizeof text, "finished: save slot %d chosen", choice);
+    Log(text);
 }
 
 const char* ModeName(u32 mode) {
@@ -244,6 +223,10 @@ ORBIS_SYSV_ABI s32 orbis_sceSaveDataDialogInitialize() {
 ORBIS_SYSV_ABI s32 orbis_sceSaveDataDialogTerminate() {
     Trace("sceSaveDataDialogTerminate", "YuH2FA7azqQ");
     if (status != kStatusNone) Log("terminate");
+    if (prompting) {
+        anyps4::slotpicker::Abort();
+        prompting = false;
+    }
     status = kStatusNone;
     return 0;
 }
@@ -309,7 +292,7 @@ ORBIS_SYSV_ABI s32 orbis_sceSaveDataDialogOpen(const DialogParam* param) {
     status = kStatusRunning;
     char text[400];
     std::snprintf(text, sizeof text, "open: mode %u (%s), display type %u%s; %s", openedMode, ModeName(openedMode), param->dispType, detail,
-                  prompting ? "asks the launcher which save slot to use" : answersItself ? "answered with the positive button after a few status updates" : "stays open until the title closes it");
+                  prompting ? "shows the save slot picker" : answersItself ? "answered with the positive button after a few status updates" : "stays open until the title closes it");
     Log(text);
     return 0;
 }
@@ -354,8 +337,7 @@ ORBIS_SYSV_ABI s32 orbis_sceSaveDataDialogGetResult(DialogResult* result) {
 ORBIS_SYSV_ABI s32 orbis_sceSaveDataDialogClose() {
     Trace("sceSaveDataDialogClose", "fH46Lag88XY");
     if (prompting) {
-        anyps4::LiveSaveBlock* block = PromptBlock();
-        if (block != nullptr) block->promptState.store(kPromptIdle);
+        anyps4::slotpicker::Abort();
         prompting = false;
     }
     if (status == kStatusRunning) {

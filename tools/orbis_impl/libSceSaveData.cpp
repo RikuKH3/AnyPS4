@@ -203,6 +203,20 @@ std::string PathToAnsiForLog(const fs::path& path) {
     return result;
 }
 
+// Logging only, like PathToAnsiForLog: converts UTF-8 text from the title (param.sfo strings are UTF-8) to the console's CP_ACP.
+std::string Utf8ToAnsiForLog(const std::string& utf8) {
+    if (utf8.empty()) return {};
+    const int wideSize = MultiByteToWideChar(CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), nullptr, 0);
+    if (wideSize <= 0) return utf8;
+    std::wstring wide(static_cast<std::size_t>(wideSize), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), wide.data(), wideSize);
+    const int size = WideCharToMultiByte(CP_ACP, 0, wide.data(), wideSize, nullptr, 0, nullptr, nullptr);
+    if (size <= 0) return utf8;
+    std::string result(static_cast<std::size_t>(size), '\0');
+    WideCharToMultiByte(CP_ACP, 0, wide.data(), wideSize, result.data(), size, nullptr, nullptr);
+    return result;
+}
+
 fs::path ExecutableDirectory() {
     wchar_t buffer[MAX_PATH];
     const DWORD length = GetModuleFileNameW(nullptr, buffer, MAX_PATH);
@@ -561,7 +575,7 @@ ORBIS_SYSV_ABI s32 orbis_sceSaveDataSetParam(const MountPoint* mountPoint, u32 t
     }
     if (type != kParamMtime) param.mtime = static_cast<std::int64_t>(std::time(nullptr));
     if (!SaveParam(slot->hostPath, param)) return kErrorInternal;
-    Log("set param type " + std::to_string(type) + " on " + slot->mountPoint + " (title \"" + CString(param.title, sizeof param.title) + "\", user param " +
+    Log("set param type " + std::to_string(type) + " on " + slot->mountPoint + " (title \"" + Utf8ToAnsiForLog(CString(param.title, sizeof param.title)) + "\", user param " +
         std::to_string(param.userParam) + ")");
     return 0;
 }

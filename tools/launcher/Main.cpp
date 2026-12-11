@@ -17,7 +17,6 @@
 #include "LiveAudio.hpp"
 #include "LiveSave.hpp"
 #include "Localization.hpp"
-#include "SavePicker.hpp"
 #include "PadKeyNames.hpp"
 #include "Process.hpp"
 #include "SaveBackup.hpp"
@@ -293,18 +292,6 @@ void PollSaveActivity() {
     AppendLog(loc::Fmt(L"The game saved in Save Slot {0}.", {std::to_wstring(activity.lastSavedSlot)}));
 }
 
-int AnswerSavePrompt(unsigned long pid, const std::wstring& installDirectory, bool useXInput, int confirmButton) {
-    static bool busy = false;
-    int activeSlot = 0;
-    if (busy || pid == 0 || !launcher::SavePromptPending(pid, activeSlot) || !launcher::AcceptSavePrompt(pid)) return -1;
-    busy = true;
-    const launcher::SlotChoice choice = launcher::PickSaveSlot(installDirectory, activeSlot, [pid] { return launcher::SavePromptOpen(pid); }, useXInput, confirmButton);
-    busy = false;
-    if (choice.withdrawn) return -1;
-    launcher::AnswerSavePrompt(pid, choice.slot);
-    return choice.slot;
-}
-
 std::wstring LauncherPath() {
     wchar_t buffer[MAX_PATH * 2];
     const DWORD length = GetModuleFileNameW(nullptr, buffer, static_cast<DWORD>(std::size(buffer)));
@@ -466,12 +453,7 @@ int PlayDirect() {
     }
     launcher::DiscordPresence presence;
     StartPresence(presence, settings, process, [](const std::wstring&) {});
-    const unsigned long pid = GetProcessId(process);
-    ui::Init();
-    while (WaitForSingleObject(process, 50) == WAIT_TIMEOUT) {
-        if (settings.askSaveSlot) AnswerSavePrompt(pid, settings.installDirectory, settings.xinput, settings.confirmButton);
-    }
-    ui::Shutdown();
+    WaitForSingleObject(process, INFINITE);
     presence.Stop();
     CloseHandle(process);
     return 0;
@@ -1225,20 +1207,6 @@ void ChooseSaveSlot() {
     }
 }
 
-void AnswerSavePromptInWindow() {
-    const int slot = AnswerSavePrompt(g_gamePid, g_settings.installDirectory, g_settings.xinput, g_settings.confirmButton);
-    if (slot < 0) return;
-    if (slot == 0) {
-        AppendLog(loc::Tr(L"The save was canceled."));
-        return;
-    }
-    g_settings.saveSlot = slot;
-    SetWindowTextW(Control(kIdSaveSlot), loc::Tr(kSaveSlotCaptions[SaveSlotIndex()]));
-    InvalidateRect(g_window, nullptr, FALSE);
-    PersistSettings();
-    AppendLog(loc::Fmt(L"Saving in Save Slot {0}.", {std::to_wstring(slot)}));
-}
-
 // Applies g_settings.language to the whole window: fonts, captions, drop-downs and everything painted from keys.
 void ApplyLanguage() {
     loc::SetLanguage(g_settings.language);
@@ -1332,7 +1300,6 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM wParam, LPARA
             UpdateHover();
             if (++ticks % 20 == 0) RefreshGameRunning();
             if (ticks % 10 == 0) PollSaveActivity();
-            if (g_gamePid != 0) AnswerSavePromptInWindow();
             return 0;
         }
         break;

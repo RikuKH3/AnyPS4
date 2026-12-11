@@ -67,7 +67,7 @@
     <ClCompile Include="Bundle.cpp" /><ClCompile Include="DiscordPresence.cpp" />
     <ClCompile Include="LiveAudio.cpp" /><ClCompile Include="LiveSave.cpp" />
     <ClCompile Include="Main.cpp" /><ClCompile Include="Process.cpp" />
-    <ClCompile Include="SaveBackup.cpp" /><ClCompile Include="SavePicker.cpp" />
+    <ClCompile Include="SaveBackup.cpp" />
     <ClCompile Include="Settings.cpp" /><ClCompile Include="SteamIntegration.cpp" />
     <ClCompile Include="Ui.cpp" /><ClCompile Include="Zip.cpp" />
   </ItemGroup>
@@ -75,7 +75,7 @@
     <ClInclude Include="Bundle.hpp" /><ClInclude Include="DiscordPresence.hpp" />
     <ClInclude Include="LiveAudio.hpp" /><ClInclude Include="LiveSave.hpp" />
     <ClInclude Include="Process.hpp" /><ClInclude Include="SaveBackup.hpp" />
-    <ClInclude Include="SavePicker.hpp" /><ClInclude Include="Settings.hpp" />
+    <ClInclude Include="Settings.hpp" />
     <ClInclude Include="SteamIntegration.hpp" /><ClInclude Include="Ui.hpp" />
     <ClInclude Include="Zip.hpp" />
   </ItemGroup>

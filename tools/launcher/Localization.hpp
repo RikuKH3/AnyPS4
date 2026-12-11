@@ -250,17 +250,7 @@ inline const Entry* Entries(std::size_t& count) {
         {L"  {0}: no image found (add one to a steam_art folder)", L"  {0}：画像が見つかりません（steam_art フォルダーに追加してください）"},
         {L"  {0}: {1}", L"  {0}：{1}"},
 
-        // ---- Save picker -----------------------------------------------------------
-        {L"Save data", L"セーブデータ"},
-        {L"Save Manager", L"セーブマネージャー"},
-        {L"Where do you want to save your progress?\nThe other slots stay as they are.", L"ここまでの進行状況をどのスロットにセーブしますか？\nほかのスロットはそのまま残ります。"},
-        {L"active", L"使用中"},
-        {L"Cancel", L"キャンセル"},
-        {L"Empty", L"空き"},
-        {L"Saved", L"保存済み"},
-        {L"Saved %d/%m/%Y %H:%M", L"保存日時：%Y/%m/%d %H:%M"},
-        {L"The save was canceled.", L"セーブをキャンセルしました。"},
-        {L"Saving in Save Slot {0}.", L"セーブスロット{0}にセーブしています。"},
+        // ---- Save slot messages ----------------------------------------------------
         {L"{0} selected. The running game uses it from its next save, autosaves included.", L"{0}を選択しました。起動中のゲームでは、次回のセーブ（オートセーブを含む）から使用されます。"},
         {L"{0} selected, but the running game has not opened its save system yet: close it and press PLAY to use the new slot.", L"{0}を選択しましたが、起動中のゲームはまだセーブシステムを開いていません。新しいスロットを使うには、ゲームを終了してから「プレイ」を押してください。"},
 
