@@ -487,12 +487,35 @@ inline void RunWindow() {
     AdjustWindowRectEx(&frame, style, FALSE, extended);
     const int width = frame.right - frame.left;
     const int height = frame.bottom - frame.top;
-    MONITORINFO monitor{};
-    monitor.cbSize = sizeof monitor;
-    GetMonitorInfoW(MonitorFromWindow(g_window.previous, MONITOR_DEFAULTTOPRIMARY), &monitor);
-    const int x = monitor.rcWork.left + (monitor.rcWork.right - monitor.rcWork.left - width) / 2;
-    const int y = monitor.rcWork.top + (monitor.rcWork.bottom - monitor.rcWork.top - height) / 2;
-    g_window.window = CreateWindowExW(extended, L"AnyPS4GameSlotPicker", g_window.text->windowTitle, style, x, y, width, height, nullptr, nullptr, instance, nullptr);
+    // Center the picker over the game window's client area, rather than over the monitor.
+    // The client area excludes the title bar and borders, so the picker is centered over the
+    // actual game content. Fall back to the monitor work area if the previous window is gone
+    // or its client rectangle cannot be retrieved.
+    RECT bounds{};
+    bool haveBounds = false;
+    if (g_window.previous != nullptr && IsWindow(g_window.previous)) {
+        if (GetClientRect(g_window.previous, &bounds)) {
+            POINT topLeft{bounds.left, bounds.top};
+            POINT bottomRight{bounds.right, bounds.bottom};
+            if (ClientToScreen(g_window.previous, &topLeft) && ClientToScreen(g_window.previous, &bottomRight)) {
+                bounds = RECT{topLeft.x, topLeft.y, bottomRight.x, bottomRight.y};
+                haveBounds = bounds.right > bounds.left && bounds.bottom > bounds.top;
+            }
+        }
+    }
+    if (!haveBounds) {
+        MONITORINFO monitor{};
+        monitor.cbSize = sizeof monitor;
+        if (GetMonitorInfoW(MonitorFromWindow(g_window.previous, MONITOR_DEFAULTTOPRIMARY), &monitor)) {
+            bounds = monitor.rcWork;
+        } else {
+            bounds = RECT{0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)};
+        }
+    }
+    const int x = bounds.left + (bounds.right - bounds.left - width) / 2;
+    const int y = bounds.top + (bounds.bottom - bounds.top - height) / 2;
+    g_window.window = CreateWindowExW(extended, L"AnyPS4GameSlotPicker", g_window.text->windowTitle, style, x, y, width, height,
+                                      nullptr, nullptr, instance, nullptr);
     if (g_window.window == nullptr) {
         g_shared.choice.store(-1);
         return;
