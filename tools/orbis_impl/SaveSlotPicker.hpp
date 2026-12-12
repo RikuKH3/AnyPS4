@@ -95,7 +95,6 @@ struct Window {
     bool firstPaintDone = false;
     bool confirmIsB = false;
     bool prevConfirm = false;
-    bool prevCancel = false;
     int navDir = 0;
     ULONGLONG navNext = 0;
     int dpi = 96;
@@ -306,7 +305,6 @@ inline void ArmPad() {
     ReadPad(pad);
     // A button that is already held when the picker opens must be released before it counts.
     g_window.prevConfirm = g_window.confirmIsB ? pad.b : pad.a;
-    g_window.prevCancel = g_window.confirmIsB ? pad.a : pad.b;
     g_window.navDir = 0;
 }
 
@@ -314,11 +312,8 @@ inline void PollPad() {
     PadState pad;
     if (!ReadPad(pad)) return;
     const bool confirmNow = g_window.confirmIsB ? pad.b : pad.a;
-    const bool cancelNow = g_window.confirmIsB ? pad.a : pad.b;
     const bool confirmPressed = confirmNow && !g_window.prevConfirm;
-    const bool cancelPressed = cancelNow && !g_window.prevCancel;
     g_window.prevConfirm = confirmNow;
-    g_window.prevCancel = cancelNow;
     const int dir = pad.up == pad.down ? 0 : (pad.up ? -1 : 1);
     const ULONGLONG now = GetTickCount64();
     if (dir != g_window.navDir) {
@@ -329,8 +324,9 @@ inline void PollPad() {
         g_window.navNext = now + kRepeatIntervalMilliseconds;
         MoveFocus(dir);
     }
+    // Only the confirm button acts (on the focused slot, or on the Cancel button when that has the focus). The other face button
+    // (B/Circle, or A/Cross when ENTER_BUTTON_ASSIGN=0) does nothing, so the picker cannot be left by accident without saving.
     if (confirmPressed) Finish(g_window.focus == kCancelFocus ? 0 : g_window.focus + 1);
-    else if (cancelPressed) Finish(0);
 }
 
 inline LRESULT CALLBACK Procedure(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
@@ -370,8 +366,8 @@ inline LRESULT CALLBACK Procedure(HWND window, UINT message, WPARAM wParam, LPAR
         return 0;
     }
     case WM_KEYDOWN:
-        if (wParam == VK_ESCAPE) Finish(0);
-        else if (wParam >= '1' && wParam < '1' + kSlotCount) Finish(static_cast<int>(wParam - '0'));
+        // Escape is deliberately not handled: leaving without saving is only possible with the Cancel button or the title bar "x".
+        if (wParam >= '1' && wParam < '1' + kSlotCount) Finish(static_cast<int>(wParam - '0'));
         else if (wParam >= VK_NUMPAD1 && wParam < VK_NUMPAD1 + kSlotCount) Finish(static_cast<int>(wParam - VK_NUMPAD0));
         else if (wParam == VK_UP || wParam == VK_DOWN) MoveFocus(wParam == VK_DOWN ? 1 : -1);
         else if (wParam == VK_RETURN || wParam == VK_SPACE) Finish(g_window.focus == kCancelFocus ? 0 : g_window.focus + 1);
