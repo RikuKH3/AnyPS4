@@ -1,5 +1,6 @@
 #include <common/OrbisHle.hpp>
 #include <windows.h>
+#include <xinput.h>
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -8,6 +9,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <cwchar>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -156,6 +158,442 @@ void PaintLast(HWND window) {
     EndPaint(window, &paint);
 }
 
+// Japanese UI is used only when ORBIS_SYSTEM_PARAM_LANGUAGE=0; any other value or an unset variable gives English.
+bool UseJapanese() {
+    wchar_t langBuf[16]{};
+    const DWORD len = GetEnvironmentVariableW(L"ORBIS_SYSTEM_PARAM_LANGUAGE", langBuf, 16);
+    return len > 0 && len < 16 && std::wstring(langBuf) == L"0";
+}
+
+// Exit confirmation dialog. It is drawn the same way as the save slot picker (SaveSlotPicker.hpp): owner-drawn, double-buffered,
+// dark title bar, cloaked until the first frame is painted, rounded buttons with a violet focus border, and XInput support.
+namespace confirm_ui {
+
+constexpr COLORREF kBackground = RGB(15, 15, 22);
+constexpr COLORREF kCardBorder = RGB(44, 44, 66);
+constexpr COLORREF kButton = RGB(38, 38, 58);
+constexpr COLORREF kButtonHover = RGB(52, 52, 80);
+constexpr COLORREF kText = RGB(234, 234, 246);
+constexpr COLORREF kMuted = RGB(144, 146, 174);
+constexpr COLORREF kViolet = RGB(139, 92, 246);
+
+constexpr int kClientWidth = 440;
+constexpr int kButtonTop = 112;
+constexpr int kButtonWidth = 148;
+constexpr int kButtonHeight = 36;
+constexpr int kButtonGap = 12;
+constexpr int kClientHeight = kButtonTop + kButtonHeight + 24;
+constexpr int kFocusYes = 0;
+constexpr int kFocusNo = 1;
+constexpr UINT_PTR kTimerPad = 1;
+constexpr SHORT kStickThreshold = 16000;
+
+struct Dialog {
+    const wchar_t* windowTitle = L"";
+    const wchar_t* title = L"";
+    const wchar_t* question = L"";
+    const wchar_t* yesLabel = L"";
+    const wchar_t* noLabel = L"";
+    bool japanese = false;
+    HWND window = nullptr;
+    int focus = kFocusNo;  // "No" is the default so a stray Enter / confirm button press does not quit the game
+    bool done = false;
+    bool yes = false;
+    bool firstPaintDone = false;
+    bool confirmIsB = false;
+    bool prevConfirm = false;
+    bool prevCancel = false;
+    int navDir = 0;
+    int dpi = 96;
+    HFONT fontTitle = nullptr;
+    HFONT fontSmall = nullptr;
+    HFONT fontButton = nullptr;
+};
+
+int S(const Dialog& dialog, int value) {
+    return MulDiv(value, dialog.dpi, 96);
+}
+
+RECT MakeRect(const Dialog& dialog, int x, int y, int width, int height) {
+    return RECT{S(dialog, x), S(dialog, y), S(dialog, x + width), S(dialog, y + height)};
+}
+
+RECT NoRect(const Dialog& dialog) {
+    return MakeRect(dialog, kClientWidth - 24 - kButtonWidth, kButtonTop, kButtonWidth, kButtonHeight);
+}
+
+RECT YesRect(const Dialog& dialog) {
+    return MakeRect(dialog, kClientWidth - 24 - kButtonWidth * 2 - kButtonGap, kButtonTop, kButtonWidth, kButtonHeight);
+}
+
+int HitTest(const Dialog& dialog, int x, int y) {
+    const POINT point{x, y};
+    const RECT yes = YesRect(dialog);
+    if (PtInRect(&yes, point)) return kFocusYes;
+    const RECT no = NoRect(dialog);
+    return PtInRect(&no, point) ? kFocusNo : -1;
+}
+
+bool EnvironmentEquals(const wchar_t* name, const wchar_t* value) {
+    wchar_t buffer[16];
+    const DWORD length = GetEnvironmentVariableW(name, buffer, 16);
+    return length > 0 && length < 16 && std::wcscmp(buffer, value) == 0;
+}
+
+void FillRound(HDC dc, const RECT& rect, int radius, COLORREF fill, COLORREF border) {
+    HPEN pen = CreatePen(PS_SOLID, 1, border);
+    HBRUSH brush = CreateSolidBrush(fill);
+    HGDIOBJ oldPen = SelectObject(dc, pen);
+    HGDIOBJ oldBrush = SelectObject(dc, brush);
+    RoundRect(dc, rect.left, rect.top, rect.right, rect.bottom, radius, radius);
+    SelectObject(dc, oldPen);
+    SelectObject(dc, oldBrush);
+    DeleteObject(pen);
+    DeleteObject(brush);
+}
+
+void DrawLine(HDC dc, const wchar_t* text, RECT rect, HFONT font, COLORREF color, UINT flags) {
+    HGDIOBJ old = SelectObject(dc, font);
+    SetTextColor(dc, color);
+    SetBkMode(dc, TRANSPARENT);
+    DrawTextW(dc, text, -1, &rect, flags | DT_NOPREFIX);
+    SelectObject(dc, old);
+}
+
+void Paint(const Dialog& dialog, HDC target, const RECT& client) {
+    const int width = client.right - client.left;
+    const int height = client.bottom - client.top;
+    HDC dc = CreateCompatibleDC(target);
+    HBITMAP bitmap = CreateCompatibleBitmap(target, width, height);
+    HGDIOBJ previous = SelectObject(dc, bitmap);
+    HBRUSH background = CreateSolidBrush(kBackground);
+    const RECT whole{0, 0, width, height};
+    FillRect(dc, &whole, background);
+    DeleteObject(background);
+    DrawLine(dc, dialog.title, MakeRect(dialog, 24, 14, 392, 42), dialog.fontTitle, kText, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    DrawLine(dc, dialog.question, MakeRect(dialog, 24, 56, 392, 40), dialog.fontSmall, kMuted, DT_LEFT | DT_TOP | DT_WORDBREAK);
+    const RECT yes = YesRect(dialog);
+    const bool yesFocused = dialog.focus == kFocusYes;
+    FillRound(dc, yes, S(dialog, 8), yesFocused ? kButtonHover : kButton, yesFocused ? kViolet : kCardBorder);
+    DrawLine(dc, dialog.yesLabel, yes, dialog.fontButton, kText, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    const RECT no = NoRect(dialog);
+    const bool noFocused = dialog.focus == kFocusNo;
+    FillRound(dc, no, S(dialog, 8), noFocused ? kButtonHover : kButton, noFocused ? kViolet : kCardBorder);
+    DrawLine(dc, dialog.noLabel, no, dialog.fontButton, kText, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    BitBlt(target, client.left, client.top, width, height, dc, 0, 0, SRCCOPY);
+    SelectObject(dc, previous);
+    DeleteObject(bitmap);
+    DeleteDC(dc);
+}
+
+void Finish(Dialog& dialog, bool yes) {
+    if (dialog.done) return;
+    dialog.yes = yes;
+    dialog.done = true;
+}
+
+void MoveFocus(Dialog& dialog, int delta) {
+    dialog.focus = ((dialog.focus + delta) % 2 + 2) % 2;
+    InvalidateRect(dialog.window, nullptr, FALSE);
+}
+
+using XInputGetStateFn = DWORD(WINAPI*)(DWORD, XINPUT_STATE*);
+
+// Uses an XInput module the game process already has loaded (newest first). Nothing is loaded here: if none of them is present, XInput
+// does not work in the game either, and the dialog is then driven by mouse and keyboard only.
+XInputGetStateFn LoadXInput() {
+    static XInputGetStateFn function = nullptr;
+    if (function != nullptr) return function;
+    for (const wchar_t* name : {L"xinput1_4.dll", L"xinput1_3.dll", L"xinput9_1_0.dll"}) {
+        HMODULE module = GetModuleHandleW(name);
+        if (module == nullptr) continue;
+        function = reinterpret_cast<XInputGetStateFn>(reinterpret_cast<void*>(GetProcAddress(module, "XInputGetState")));
+        if (function != nullptr) break;
+    }
+    return function;
+}
+
+struct PadState {
+    bool previous = false;  // D-pad left, left stick left
+    bool next = false;      // D-pad right, left stick right
+    bool a = false;
+    bool b = false;
+};
+
+bool ReadPad(PadState& pad) {
+    const XInputGetStateFn getState = LoadXInput();
+    if (getState == nullptr) return false;
+    bool any = false;
+    for (DWORD i = 0; i < XUSER_MAX_COUNT; ++i) {
+        XINPUT_STATE state{};
+        if (getState(i, &state) != ERROR_SUCCESS) continue;
+        any = true;
+        const WORD buttons = state.Gamepad.wButtons;
+        pad.previous = pad.previous || (buttons & XINPUT_GAMEPAD_DPAD_LEFT) != 0 || state.Gamepad.sThumbLX < -kStickThreshold;
+        pad.next = pad.next || (buttons & XINPUT_GAMEPAD_DPAD_RIGHT) != 0 || state.Gamepad.sThumbLX > kStickThreshold;
+        pad.a = pad.a || (buttons & XINPUT_GAMEPAD_A) != 0;
+        pad.b = pad.b || (buttons & XINPUT_GAMEPAD_B) != 0;
+    }
+    return any;
+}
+
+void ArmPad(Dialog& dialog) {
+    PadState pad;
+    ReadPad(pad);
+    // A button that is already held when the dialog opens must be released before it counts.
+    dialog.prevConfirm = dialog.confirmIsB ? pad.b : pad.a;
+    dialog.prevCancel = dialog.confirmIsB ? pad.a : pad.b;
+    dialog.navDir = pad.previous == pad.next ? 0 : (pad.previous ? -1 : 1);
+}
+
+void PollPad(Dialog& dialog) {
+    PadState pad;
+    if (!ReadPad(pad)) return;
+    // ENTER_BUTTON_ASSIGN=0: B (Circle) confirms and A cancels; anything else: A (Cross) confirms and B cancels.
+    const bool confirmNow = dialog.confirmIsB ? pad.b : pad.a;
+    const bool cancelNow = dialog.confirmIsB ? pad.a : pad.b;
+    const bool confirmPressed = confirmNow && !dialog.prevConfirm;
+    const bool cancelPressed = cancelNow && !dialog.prevCancel;
+    dialog.prevConfirm = confirmNow;
+    dialog.prevCancel = cancelNow;
+    const int dir = pad.previous == pad.next ? 0 : (pad.previous ? -1 : 1);
+    if (dir != dialog.navDir) {
+        dialog.navDir = dir;
+        if (dir != 0) MoveFocus(dialog, dir);
+    }
+    // Confirm acts on the focused button; cancel always means "No", so the game keeps running.
+    if (confirmPressed) {
+        Finish(dialog, dialog.focus == kFocusYes);
+    } else if (cancelPressed) {
+        Finish(dialog, false);
+    }
+}
+
+LRESULT CALLBACK Procedure(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
+    if (message == WM_NCCREATE) {
+        const auto* create = reinterpret_cast<const CREATESTRUCTW*>(lParam);
+        SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(create->lpCreateParams));
+        return DefWindowProcW(window, message, wParam, lParam);
+    }
+    auto* dialog = reinterpret_cast<Dialog*>(GetWindowLongPtrW(window, GWLP_USERDATA));
+    if (dialog == nullptr) return DefWindowProcW(window, message, wParam, lParam);
+    switch (message) {
+    case WM_ERASEBKGND:
+        // Everything is painted double-buffered in WM_PAINT, so normally nothing is erased here (no flicker). Until the first paint
+        // has happened, however, fill with the window colour so the very first frame is never the system default (white).
+        if (!dialog->firstPaintDone) {
+            RECT client{};
+            GetClientRect(window, &client);
+            HBRUSH background = CreateSolidBrush(kBackground);
+            FillRect(reinterpret_cast<HDC>(wParam), &client, background);
+            DeleteObject(background);
+        }
+        return 1;
+    case WM_PAINT: {
+        PAINTSTRUCT paint{};
+        HDC dc = BeginPaint(window, &paint);
+        RECT client{};
+        GetClientRect(window, &client);
+        Paint(*dialog, dc, client);
+        EndPaint(window, &paint);
+        dialog->firstPaintDone = true;
+        return 0;
+    }
+    case WM_MOUSEMOVE: {
+        const int hit = HitTest(*dialog, static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam)));
+        if (hit >= 0 && hit != dialog->focus) {
+            dialog->focus = hit;
+            InvalidateRect(window, nullptr, FALSE);
+        }
+        return 0;
+    }
+    case WM_LBUTTONUP: {
+        const int hit = HitTest(*dialog, static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam)));
+        if (hit >= 0) Finish(*dialog, hit == kFocusYes);
+        return 0;
+    }
+    case WM_KEYDOWN:
+        if (wParam == VK_ESCAPE) {  // close the dialog, keep the game running
+            Finish(*dialog, false);
+        } else if (wParam == VK_LEFT) {
+            MoveFocus(*dialog, -1);
+        } else if (wParam == VK_RIGHT || wParam == VK_TAB) {
+            MoveFocus(*dialog, 1);
+        } else if (wParam == VK_RETURN || wParam == VK_SPACE) {
+            Finish(*dialog, dialog->focus == kFocusYes);
+        }
+        return 0;
+    case WM_TIMER:
+        if (wParam == kTimerPad && !dialog->done) PollPad(*dialog);
+        return 0;
+    case WM_CLOSE:  // the X button and Alt+F4 on the dialog act like "No"
+        Finish(*dialog, false);
+        return 0;
+    case WM_DESTROY:
+        KillTimer(window, kTimerPad);
+        return 0;
+    default:
+        return DefWindowProcW(window, message, wParam, lParam);
+    }
+}
+
+HFONT MakeFont(const Dialog& dialog, int pixels, int weight, const wchar_t* face) {
+    return CreateFontW(-S(dialog, pixels), 0, 0, 0, weight, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+                       DEFAULT_PITCH | FF_DONTCARE, face);
+}
+
+// Dark title bar (Windows 10 20H1+) and caption colours (Windows 11); every attribute is ignored where unavailable.
+void StyleWindow(HWND window) {
+    HMODULE dwm = LoadLibraryW(L"dwmapi.dll");
+    if (dwm == nullptr) return;
+    using SetAttribute = HRESULT(WINAPI*)(HWND, DWORD, LPCVOID, DWORD);
+    const auto set = reinterpret_cast<SetAttribute>(reinterpret_cast<void*>(GetProcAddress(dwm, "DwmSetWindowAttribute")));
+    if (set != nullptr) {
+        const BOOL dark = TRUE;
+        set(window, 20 /* DWMWA_USE_IMMERSIVE_DARK_MODE */, &dark, sizeof dark);
+        const COLORREF caption = kBackground;
+        set(window, 35 /* DWMWA_CAPTION_COLOR */, &caption, sizeof caption);
+        const COLORREF captionText = kText;
+        set(window, 36 /* DWMWA_TEXT_COLOR */, &captionText, sizeof captionText);
+    }
+    FreeLibrary(dwm);
+}
+
+// A cloaked window is fully created and receives messages and paints, but DWM does not show it yet. The window is shown cloaked, painted
+// synchronously, and only then revealed, so the first frame on screen is never the unpainted (white) one.
+void SetCloaked(HWND window, bool cloaked) {
+    HMODULE dwm = LoadLibraryW(L"dwmapi.dll");
+    if (dwm == nullptr) return;
+    using SetAttribute = HRESULT(WINAPI*)(HWND, DWORD, LPCVOID, DWORD);
+    if (const auto set = reinterpret_cast<SetAttribute>(reinterpret_cast<void*>(GetProcAddress(dwm, "DwmSetWindowAttribute")))) {
+        if (!cloaked) {
+            // GDI output is batched and DWM composes asynchronously: make sure the finished frame is what gets revealed.
+            GdiFlush();
+            using Flush = HRESULT(WINAPI*)();
+            if (const auto flush = reinterpret_cast<Flush>(reinterpret_cast<void*>(GetProcAddress(dwm, "DwmFlush")))) flush();
+        }
+        const BOOL value = cloaked ? TRUE : FALSE;
+        set(window, 13 /* DWMWA_CLOAK */, &value, sizeof value);
+    }
+    FreeLibrary(dwm);
+}
+
+}  // namespace confirm_ui
+
+// A small modal Yes/No dialog drawn like the save slot picker. Its captions come from the caller (so they follow the game language
+// instead of the Windows display language). Esc, the "x" button and the cancel gamepad button all close it as "No".
+bool ShowConfirmDialog(HWND owner, confirm_ui::Dialog& dialog) {
+    using namespace confirm_ui;
+    const HINSTANCE instance = GetModuleHandleW(nullptr);
+    static const wchar_t* const kClassName = L"AnyPS4ConfirmExit";
+    static bool registered = false;
+    if (!registered) {
+        WNDCLASSW windowClass{};
+        windowClass.lpfnWndProc = Procedure;
+        windowClass.hInstance = instance;
+        windowClass.hCursor = LoadCursorW(nullptr, MAKEINTRESOURCEW(32512));
+        windowClass.hbrBackground = CreateSolidBrush(kBackground);  // never deleted: it belongs to the window class for the life of the process
+        windowClass.lpszClassName = kClassName;
+        RegisterClassW(&windowClass);
+        registered = true;
+    }
+
+    // ENTER_BUTTON_ASSIGN=0: B (Circle) confirms and A cancels; anything else (or unset): A (Cross) confirms and B cancels.
+    dialog.confirmIsB = EnvironmentEquals(L"ORBIS_SYSTEM_PARAM_ENTER_BUTTON_ASSIGN", L"0");
+    HDC screen = GetDC(nullptr);
+    dialog.dpi = screen != nullptr ? GetDeviceCaps(screen, LOGPIXELSX) : 96;
+    if (screen != nullptr) ReleaseDC(nullptr, screen);
+    const wchar_t* face = dialog.japanese ? L"Yu Gothic UI" : L"Segoe UI";
+    dialog.fontTitle = MakeFont(dialog, 22, FW_SEMIBOLD, face);
+    dialog.fontSmall = MakeFont(dialog, 14, FW_NORMAL, face);
+    dialog.fontButton = MakeFont(dialog, 16, FW_SEMIBOLD, face);
+
+    // Loading xinput can take a noticeable moment; do it now so nothing slow happens between showing the window and its first paint.
+    LoadXInput();
+
+    const DWORD style = WS_POPUP | WS_CAPTION | WS_SYSMENU;
+    const DWORD exStyle = WS_EX_DLGMODALFRAME;
+    RECT frame{0, 0, S(dialog, kClientWidth), S(dialog, kClientHeight)};
+    AdjustWindowRectEx(&frame, style, FALSE, exStyle);
+    const int width = frame.right - frame.left;
+    const int height = frame.bottom - frame.top;
+
+    // Centered over the game window, or on the work area if that window is minimized.
+    RECT area{};
+    if (owner == nullptr || IsIconic(owner) || !GetWindowRect(owner, &area)) {
+        SystemParametersInfoW(SPI_GETWORKAREA, 0, &area, 0);
+    }
+    const int x = area.left + (area.right - area.left - width) / 2;
+    const int y = area.top + (area.bottom - area.top - height) / 2;
+
+    dialog.window = CreateWindowExW(exStyle, kClassName, dialog.windowTitle, style, x, y, width, height, owner, nullptr, instance, &dialog);
+    if (dialog.window == nullptr) {
+        DeleteObject(dialog.fontTitle);
+        DeleteObject(dialog.fontSmall);
+        DeleteObject(dialog.fontButton);
+        return false;
+    }
+    StyleWindow(dialog.window);
+
+    if (owner != nullptr) EnableWindow(owner, FALSE);
+    // Show the window cloaked, paint it (client area and frame) synchronously, and only then reveal it, so the user never sees the
+    // half-painted first frame (white window contents).
+    SetCloaked(dialog.window, true);
+    ShowWindow(dialog.window, SW_SHOW);
+    RedrawWindow(dialog.window, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN | RDW_UPDATENOW);
+    SetCloaked(dialog.window, false);
+    SetForegroundWindow(dialog.window);
+    SetFocus(dialog.window);
+    ArmPad(dialog);
+    SetTimer(dialog.window, kTimerPad, 16, nullptr);
+
+    MSG message;
+    while (!dialog.done) {
+        const BOOL got = GetMessageW(&message, nullptr, 0, 0);
+        if (got == 0) {  // WM_QUIT: pass it on and leave
+            PostQuitMessage(static_cast<int>(message.wParam));
+            break;
+        }
+        if (got < 0) break;
+        TranslateMessage(&message);
+        DispatchMessageW(&message);
+    }
+
+    if (owner != nullptr) EnableWindow(owner, TRUE);  // before DestroyWindow, so activation returns to the game window
+    DestroyWindow(dialog.window);
+    DeleteObject(dialog.fontTitle);
+    DeleteObject(dialog.fontSmall);
+    DeleteObject(dialog.fontButton);
+    return dialog.yes;
+}
+
+// Asks the user to confirm quitting. Returns true only when the user chose "Yes".
+bool ConfirmExit(HWND window) {
+    static bool asking = false;  // WM_CLOSE can arrive again while the dialog is open
+    if (asking) return false;
+    asking = true;
+
+    confirm_ui::Dialog dialog;
+    dialog.japanese = UseJapanese();
+    if (dialog.japanese) {
+        dialog.windowTitle = L"\u7D42\u4E86\u306E\u78BA\u8A8D";
+        dialog.title = L"\u30B2\u30FC\u30E0\u3092\u7D42\u4E86\u3057\u307E\u3059\u304B\uFF1F";
+        dialog.question = L"\u30BB\u30FC\u30D6\u3057\u3066\u3044\u306A\u3044\u9032\u884C\u72B6\u6CC1\u306F\u5931\u308F\u308C\u307E\u3059\u3002";
+        dialog.yesLabel = L"\u306F\u3044";
+        dialog.noLabel = L"\u3044\u3044\u3048";
+    } else {
+        dialog.windowTitle = L"Confirmation";
+        dialog.title = L"Quit the game?";
+        dialog.question = L"Progress that has not been saved will be lost.";
+        dialog.yesLabel = L"Yes";
+        dialog.noLabel = L"No";
+    }
+
+    const bool confirmed = ShowConfirmDialog(window, dialog);
+    asking = false;
+    return confirmed;
+}
+
 LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
     switch (message) {
     case WM_PAINT:
@@ -174,8 +612,14 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM wParam, LPARA
         return 0;
     }
     case WM_CLOSE:
+        if (!ConfirmExit(window)) {
+            return 0;  // the user chose "No": keep running
+        }
         Log("window closed by the user; exiting");
-        ExitProcess(0);
+        ShowWindow(window, SW_HIDE);
+        Sleep(500); // Time given to a save data write that may be in progress before the process is terminated. TerminateProcess skips the slow ExitProcess shutdown (other threads, DLL detach); stderr is flushed on every Log call.
+        TerminateProcess(GetCurrentProcess(), 0);
+        return 0;
     case WM_DESTROY:
         PostQuitMessage(0);
         return 0;
@@ -185,9 +629,7 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM wParam, LPARA
 }
 
 std::wstring TitleBase() {
-    wchar_t langBuf[16]{};
-    const DWORD len = GetEnvironmentVariableW(L"ORBIS_SYSTEM_PARAM_LANGUAGE", langBuf, 16);
-    if (len > 0 && len < 16 && std::wstring(langBuf) == L"0") {
+    if (UseJapanese()) {
         return L"\u9B54\u5973\u3068\u767E\u9A0E\u5175 Revival";
     }
     return L"The Witch and the Hundred Knight: Revival Edition";
