@@ -92,6 +92,7 @@ struct Window {
     int focus = 0;
     int result = 0;
     bool done = false;
+    bool firstPaintDone = false;
     bool confirmIsB = false;
     bool prevConfirm = false;
     bool prevCancel = false;
@@ -256,17 +257,16 @@ inline void Finish(int slot) {
 
 using XInputGetStateFn = DWORD(WINAPI*)(DWORD, XINPUT_STATE*);
 
+// Uses an XInput module the game process already has loaded (newest first). Nothing is loaded here: if none of them is present, XInput
+// does not work in the game either, and the picker is then driven by mouse and keyboard only.
 inline XInputGetStateFn LoadXInput() {
     static XInputGetStateFn function = nullptr;
-    static bool tried = false;
-    if (tried) return function;
-    tried = true;
+    if (function != nullptr) return function;
     for (const wchar_t* name : {L"xinput1_4.dll", L"xinput1_3.dll", L"xinput9_1_0.dll"}) {
-        HMODULE module = LoadLibraryW(name);
+        HMODULE module = GetModuleHandleW(name);
         if (module == nullptr) continue;
         function = reinterpret_cast<XInputGetStateFn>(reinterpret_cast<void*>(GetProcAddress(module, "XInputGetState")));
         if (function != nullptr) break;
-        FreeLibrary(module);
     }
     return function;
 }
@@ -336,6 +336,15 @@ inline void PollPad() {
 inline LRESULT CALLBACK Procedure(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
     switch (message) {
     case WM_ERASEBKGND:
+        // Everything is painted double-buffered in WM_PAINT, so normally nothing is erased here (no flicker). Until the first paint
+        // has happened, however, fill with the window colour so the very first frame is never the system default (white).
+        if (!g_window.firstPaintDone) {
+            RECT client{};
+            GetClientRect(window, &client);
+            HBRUSH background = CreateSolidBrush(kBackground);
+            FillRect(reinterpret_cast<HDC>(wParam), &client, background);
+            DeleteObject(background);
+        }
         return 1;
     case WM_PAINT: {
         PAINTSTRUCT paint{};
@@ -344,6 +353,7 @@ inline LRESULT CALLBACK Procedure(HWND window, UINT message, WPARAM wParam, LPAR
         GetClientRect(window, &client);
         Paint(dc, client);
         EndPaint(window, &paint);
+        g_window.firstPaintDone = true;
         return 0;
     }
     case WM_MOUSEMOVE: {
@@ -405,6 +415,42 @@ inline bool EnvironmentEquals(const wchar_t* name, const wchar_t* value) {
     return length > 0 && length < 16 && std::wcscmp(buffer, value) == 0;
 }
 
+// Dark title bar (Windows 10 20H1+) and caption colours (Windows 11); every attribute is ignored where unavailable.
+inline void StyleWindow(HWND window) {
+    HMODULE dwm = LoadLibraryW(L"dwmapi.dll");
+    if (dwm == nullptr) return;
+    using SetAttribute = HRESULT(WINAPI*)(HWND, DWORD, LPCVOID, DWORD);
+    const auto set = reinterpret_cast<SetAttribute>(reinterpret_cast<void*>(GetProcAddress(dwm, "DwmSetWindowAttribute")));
+    if (set != nullptr) {
+        const BOOL dark = TRUE;
+        set(window, 20 /* DWMWA_USE_IMMERSIVE_DARK_MODE */, &dark, sizeof dark);
+        const COLORREF caption = kBackground;
+        set(window, 35 /* DWMWA_CAPTION_COLOR */, &caption, sizeof caption);
+        const COLORREF captionText = kText;
+        set(window, 36 /* DWMWA_TEXT_COLOR */, &captionText, sizeof captionText);
+    }
+    FreeLibrary(dwm);
+}
+
+// A cloaked window is fully created and receives messages and paints, but DWM does not show it yet. The window is shown cloaked, painted
+// synchronously, and only then revealed, so the first frame on screen is never the unpainted (white) one.
+inline void SetCloaked(HWND window, bool cloaked) {
+    HMODULE dwm = LoadLibraryW(L"dwmapi.dll");
+    if (dwm == nullptr) return;
+    using SetAttribute = HRESULT(WINAPI*)(HWND, DWORD, LPCVOID, DWORD);
+    if (const auto set = reinterpret_cast<SetAttribute>(reinterpret_cast<void*>(GetProcAddress(dwm, "DwmSetWindowAttribute")))) {
+        if (!cloaked) {
+            // GDI output is batched and DWM composes asynchronously: make sure the finished frame is what gets revealed.
+            GdiFlush();
+            using Flush = HRESULT(WINAPI*)();
+            if (const auto flush = reinterpret_cast<Flush>(reinterpret_cast<void*>(GetProcAddress(dwm, "DwmFlush")))) flush();
+        }
+        const BOOL value = cloaked ? TRUE : FALSE;
+        set(window, 13 /* DWMWA_CLOAK */, &value, sizeof value);
+    }
+    FreeLibrary(dwm);
+}
+
 inline void RunWindow() {
     HINSTANCE instance = ThisModule();
     g_window = Window{};
@@ -426,6 +472,7 @@ inline void RunWindow() {
         windowClass.lpfnWndProc = Procedure;
         windowClass.hInstance = instance;
         windowClass.hCursor = LoadCursorW(nullptr, MAKEINTRESOURCEW(32512));
+        windowClass.hbrBackground = CreateSolidBrush(kBackground);  // never deleted: it belongs to the window class for the life of the process
         windowClass.lpszClassName = L"AnyPS4GameSlotPicker";
         RegisterClassW(&windowClass);
         registered = true;
@@ -434,6 +481,9 @@ inline void RunWindow() {
     g_window.fontTitle = MakeFont(22, FW_SEMIBOLD, face);
     g_window.fontSmall = MakeFont(14, FW_NORMAL, face);
     g_window.fontButton = MakeFont(16, FW_SEMIBOLD, face);
+
+    // Loading xinput can take a noticeable moment; do it now so nothing slow happens between showing the window and its first paint.
+    LoadXInput();
 
     const DWORD style = WS_POPUP | WS_CAPTION | WS_SYSMENU;
     const DWORD extended = WS_EX_TOPMOST | WS_EX_DLGMODALFRAME;
@@ -451,15 +501,14 @@ inline void RunWindow() {
         g_shared.choice.store(-1);
         return;
     }
-    // Dark title bar (Windows 10 20H1+); ignored where unavailable.
-    if (HMODULE dwm = LoadLibraryW(L"dwmapi.dll")) {
-        using SetAttribute = HRESULT(WINAPI*)(HWND, DWORD, LPCVOID, DWORD);
-        const auto set = reinterpret_cast<SetAttribute>(reinterpret_cast<void*>(GetProcAddress(dwm, "DwmSetWindowAttribute")));
-        const BOOL dark = TRUE;
-        if (set != nullptr) set(g_window.window, 20, &dark, sizeof dark);
-    }
+    StyleWindow(g_window.window);
+    // Show the window cloaked, paint it (client area and frame) synchronously, and only then reveal it, so the user never sees the
+    // half-painted first frame (white window contents).
+    SetCloaked(g_window.window, true);
     ShowWindow(g_window.window, SW_SHOW);
     SetWindowPos(g_window.window, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+    RedrawWindow(g_window.window, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN | RDW_UPDATENOW);
+    SetCloaked(g_window.window, false);
     SetForegroundWindow(g_window.window);
     SetFocus(g_window.window);
     SetTimer(g_window.window, kTimerWatch, 50, nullptr);

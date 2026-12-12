@@ -807,7 +807,7 @@ void CreateControls() {
     AddCard(kPageSettings, 24, 492, 340, 176, L"SAVE SLOT");
     AddLabel(kPageSettings, 44, 527, 300, 20, L"Slot the game loads and saves in", ui::kFontSmall, ui::kText);
     AddButton(kPageSettings, kSaveSlotCaptions[SaveSlotIndex()], 44, 550, 300, 28, kIdSaveSlot);
-    AddCheckbox(kPageSettings, L"Ask which slot when saving at the fairy", 44, 582, 300, kIdAskSaveSlot, g_settings.askSaveSlot);
+    AddCheckbox(kPageSettings, L"Ask which slot when saving", 44, 582, 300, kIdAskSaveSlot, g_settings.askSaveSlot);
     AddLabel(kPageSettings, 44, 614, 300, 44, L"Each slot has its own saves. A running game uses a new slot from its next save.",
              ui::kFontSmall, ui::kMuted, DT_LEFT | DT_TOP | DT_WORDBREAK);
 

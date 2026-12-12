@@ -114,7 +114,7 @@ inline const Entry* Entries(std::size_t& count) {
         {L"Save Slot 4", L"セーブスロット4"},
         {L"Save Slot 5", L"セーブスロット5"},
         {L"Save Slot {0}", L"セーブスロット{0}"},
-        {L"Ask which slot when saving at the fairy", L"妖精でセーブするときにスロットを選ぶ"},
+        {L"Ask which slot when saving", L"セーブするときにスロットを選ぶ"},
         {L"Each slot has its own saves. A running game uses a new slot from its next save.", L"セーブはスロットごとに別管理です。\n起動中のゲームでは、次回のセーブから切り替わります。"},
         {L"Applied live while the game runs", L"ゲーム実行中でもすぐ反映されます。"},
         {L"Music (BGM): {0} %", L"BGM：{0}%"},
