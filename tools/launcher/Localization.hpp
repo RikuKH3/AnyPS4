@@ -123,7 +123,8 @@ inline const Entry* Entries(std::size_t& count) {
         {L"Click a key to change it. Escape cancels.", L"クリックして新しいキーを押します。Escでキャンセル。"},
         {L"press...", L"キー入力…"},
         {L"Use an XInput gamepad (slot 1) when connected", L"接続時はXInputゲームパッド(1台目)を使う"},
-        {L"Touch pad (right side) is mapped to \"B + View button\"", L"タッチパッドボタン(右)は『B＋ビューボタン』に割り当てられています。"},
+        {L"Touch pad (right side) is mapped to \"B + View button\".", L"タッチパッドボタン(右)は『B＋ビューボタン』に割り当てられています。"},
+        {L"To exit the game, press LT + RT + LB + RB + View + Menu\nat the same time.", L"ゲームを終了するには、LT＋RT＋LB＋RB＋ビューボタン＋メニューボタン\nを同時に押し続けてください。"},
 
         // ---- Controller binding labels --------------------------------------------
         {L"Square", L"□ボタン"},

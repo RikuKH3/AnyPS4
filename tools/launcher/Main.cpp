@@ -869,7 +869,8 @@ void CreateControls() {
         }
     }
     AddCheckbox(kPageSettings, L"Use an XInput gamepad (slot 1) when connected", 748, 520, 380, kIdXInput, g_settings.xinput);
-    AddLabel(kPageSettings, 748, 548, 360, 32, L"Touch pad (right side) is mapped to \"B + View button\"", ui::kFontSmall, ui::kMuted, DT_LEFT | DT_TOP | DT_WORDBREAK);
+    AddLabel(kPageSettings, 748, 552, 388, 32, L"Touch pad (right side) is mapped to \"B + View button\".", ui::kFontSmall, ui::kMuted, DT_LEFT | DT_TOP | DT_WORDBREAK);
+    AddLabel(kPageSettings, 748, 580, 400, 48, L"To exit the game, press LT + RT + LB + RB + View + Menu\nat the same time.", ui::kFontSmall, ui::kMuted, DT_LEFT | DT_TOP);
 
 //    AppendLog(L"AnyPS4 launcher settings: " + launcher::SettingsPath());
 //    std::wstring bundle;

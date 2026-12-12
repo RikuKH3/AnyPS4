@@ -478,6 +478,25 @@ void SetCloaked(HWND window, bool cloaked) {
     FreeLibrary(dwm);
 }
 
+// True while the gamepad quit combo is held: LT + RT + LB + RB + Back + Start. Only slot 0 is read (the slot the game's pad uses): polling the
+// empty slots can be slow, and this runs on the window thread. When no gamepad answers (or no XInput module is loaded), nothing is queried
+// for kRecheckMs, so a keyboard-only session costs one tick-count comparison per call.
+bool ExitComboHeld() {
+    constexpr ULONGLONG kRecheckMs = 2000;
+    static ULONGLONG nextCheck = 0;
+    const ULONGLONG now = GetTickCount64();
+    if (now < nextCheck) return false;
+    const XInputGetStateFn getState = LoadXInput();
+    XINPUT_STATE state{};
+    if (getState == nullptr || getState(0, &state) != ERROR_SUCCESS) {
+        nextCheck = now + kRecheckMs;
+        return false;
+    }
+    constexpr WORD kCombo = XINPUT_GAMEPAD_LEFT_SHOULDER | XINPUT_GAMEPAD_RIGHT_SHOULDER | XINPUT_GAMEPAD_BACK | XINPUT_GAMEPAD_START;
+    return (state.Gamepad.wButtons & kCombo) == kCombo && state.Gamepad.bLeftTrigger > XINPUT_GAMEPAD_TRIGGER_THRESHOLD &&
+           state.Gamepad.bRightTrigger > XINPUT_GAMEPAD_TRIGGER_THRESHOLD;
+}
+
 }  // namespace confirm_ui
 
 // A small modal Yes/No dialog drawn like the save slot picker. Its captions come from the caller (so they follow the game language
@@ -512,7 +531,7 @@ bool ShowConfirmDialog(HWND owner, confirm_ui::Dialog& dialog) {
     LoadXInput();
 
     const DWORD style = WS_POPUP | WS_CAPTION | WS_SYSMENU;
-    const DWORD exStyle = WS_EX_DLGMODALFRAME;
+    const DWORD exStyle = WS_EX_TOPMOST | WS_EX_DLGMODALFRAME;
     RECT frame{0, 0, S(dialog, kClientWidth), S(dialog, kClientHeight)};
     AdjustWindowRectEx(&frame, style, FALSE, exStyle);
     const int width = frame.right - frame.left;
@@ -567,11 +586,45 @@ bool ShowConfirmDialog(HWND owner, confirm_ui::Dialog& dialog) {
     return dialog.yes;
 }
 
+// Closes the save-slot picker before showing the exit confirmation. The picker is
+// owned by libSceSaveData, so communicate with its window instead of relying on
+// header-level state that may be duplicated across DLLs.
+bool CloseSaveSlotPicker() {
+    HWND picker = FindWindowW(L"AnyPS4GameSlotPicker", nullptr);
+    if (picker == nullptr || !IsWindow(picker) || !IsWindowVisible(picker)) return true;
+
+    DWORD processId = 0;
+    GetWindowThreadProcessId(picker, &processId);
+    if (processId != GetCurrentProcessId()) return true;
+
+    // The picker handles WM_CLOSE by cancelling the selection and destroying
+    // its window. Send synchronously so it is gone before the exit dialog opens.
+    DWORD_PTR messageResult = 0;
+    if (SendMessageTimeoutW(picker, WM_CLOSE, 0, 0,
+                            SMTO_ABORTIFHUNG | SMTO_BLOCK, 5000, &messageResult) == 0 &&
+        IsWindow(picker)) {
+        Log("could not close the save-slot picker; exit confirmation was cancelled");
+        return false;
+    }
+
+    return !IsWindow(picker);
+}
+
+// Read by libScePad.prx (through OrbisVideoOutExitDialogFlag) so the game does not react to the buttons used to drive the exit dialog.
+// 0: no dialog. 1: the dialog is on screen, the pad reports nothing pressed. 2: the dialog is closed, but the pad keeps reporting nothing
+// pressed until every button has been released (the one that closed the dialog is usually still held); the pad then resets it to 0.
+volatile LONG exitDialogOpen = 0;
+
 // Asks the user to confirm quitting. Returns true only when the user chose "Yes".
 bool ConfirmExit(HWND window) {
     static bool asking = false;  // WM_CLOSE can arrive again while the dialog is open
     if (asking) return false;
     asking = true;
+
+    if (!CloseSaveSlotPicker()) {
+        asking = false;
+        return false;
+    }
 
     confirm_ui::Dialog dialog;
     dialog.japanese = UseJapanese();
@@ -589,10 +642,15 @@ bool ConfirmExit(HWND window) {
         dialog.noLabel = L"No";
     }
 
+    InterlockedExchange(&exitDialogOpen, 1);
     const bool confirmed = ShowConfirmDialog(window, dialog);
+    InterlockedExchange(&exitDialogOpen, 2);
     asking = false;
     return confirmed;
 }
+
+constexpr UINT_PTR kTimerExitCombo = 2;  // polls the gamepad quit combo on the game window
+constexpr UINT kExitComboPollMs = 50;
 
 LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
     switch (message) {
@@ -611,6 +669,25 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM wParam, LPARA
         SetWindowTextW(window, title.c_str());
         return 0;
     }
+    case WM_KEYDOWN:
+        // Esc acts like Alt+F4 (WM_CLOSE -> exit confirmation). Auto-repeat (bit 30 of lParam: the key was already down) is ignored, so
+        // holding Esc, or Esc that has just closed the dialog as "No" and is still held, does not open the dialog again.
+        if (wParam == VK_ESCAPE && (lParam & (1 << 30)) == 0) {
+            PostMessageW(window, WM_CLOSE, 0, 0);
+            return 0;
+        }
+        return DefWindowProcW(window, message, wParam, lParam);
+    case WM_TIMER:
+        if (wParam == kTimerExitCombo) {
+            // Gamepad quit combo: acts like Alt+F4 (WM_CLOSE -> exit confirmation). Only the moment the combo becomes held counts, so
+            // holding it through the dialog does not reopen it.
+            static bool held = false;
+            const bool now = confirm_ui::ExitComboHeld();
+            if (now && !held) PostMessageW(window, WM_CLOSE, 0, 0);
+            held = now;
+            return 0;
+        }
+        return DefWindowProcW(window, message, wParam, lParam);
     case WM_CLOSE:
         if (!ConfirmExit(window)) {
             return 0;  // the user chose "No": keep running
@@ -702,6 +779,7 @@ void WindowThread(u32 width, u32 height) {
         state.windowWidth = width;
         state.windowHeight = height;
     }
+    if (window != nullptr) SetTimer(window, kTimerExitCombo, kExitComboPollMs, nullptr);
     char text[160];
     std::snprintf(text, sizeof text, "window created: %ux%u shown at %.0f%% (hwnd %p)", width, height, scale * 100.0, static_cast<void*>(window));
     Log(text);
@@ -839,6 +917,11 @@ void Present(s32 bufferIndex, s64 flipArg, const PixelSource* source = nullptr) 
 }  // namespace
 
 extern "C" {
+
+// Address of the "exit confirmation dialog is open" flag, for libScePad.prx. The pad resolves it once and then only reads the value.
+__declspec(dllexport) volatile LONG* OrbisVideoOutExitDialogFlag() {
+    return &exitDialogOpen;
+}
 
 __declspec(dllexport) void OrbisVideoOutPresent(s32 bufferIndex, s64 flipArg) {
     Present(bufferIndex, flipArg);

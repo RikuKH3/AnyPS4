@@ -320,6 +320,20 @@ int Key(std::size_t binding) {
     return mapping.keys[binding];
 }
 
+// Points at the exit dialog flag (0 closed, 1 open, 2 closed but buttons still to be released) exported by libSceVideoOut.prx. Resolved once, on the first read; if the module or
+// the export is missing it points at a flag that stays 0, so a read never costs more than one load and one branch.
+volatile LONG* exitDialogFlag = nullptr;
+
+volatile LONG* ResolveExitDialogFlag() {
+    static volatile LONG never = 0;
+    using FlagFunction = volatile LONG* (*)();
+    if (const HMODULE videoOut = GetModuleHandleW(L"libSceVideoOut.prx")) {
+        const auto function = reinterpret_cast<FlagFunction>(reinterpret_cast<void*>(GetProcAddress(videoOut, "OrbisVideoOutExitDialogFlag")));
+        if (function != nullptr) return function();
+    }
+    return &never;
+}
+
 }  // namespace
 
 extern "C" {
@@ -350,52 +364,75 @@ ORBIS_SYSV_ABI s32 orbis_scePadReadState(s32 handle, PadData* data) {
     if (handle != kHandle) return kErrorInvalidHandle;
     if (data == nullptr) return kErrorInvalidArg;
     std::memset(data, 0, sizeof *data);
-    LoadMapping();
+    if (exitDialogFlag == nullptr) exitDialogFlag = ResolveExitDialogFlag();
+    const auto now = std::chrono::steady_clock::now();
     u32 buttons = 0;
-    if (Down(Key(0))) buttons |= kCross;
-    if (Down(Key(1))) buttons |= kCircle;
-    if (Down(Key(2))) buttons |= kSquare;
-    if (Down(Key(3))) buttons |= kTriangle;
-    if (Down(Key(4))) buttons |= kUp;
-    if (Down(Key(5))) buttons |= kDown;
-    if (Down(Key(6))) buttons |= kLeft;
-    if (Down(Key(7))) buttons |= kRight;
-    if (Down(Key(8))) buttons |= kL1;
-    if (Down(Key(9))) buttons |= kR1;
-    if (Down(Key(10))) buttons |= kL2;
-    if (Down(Key(11))) buttons |= kR2;
-    if (Down(Key(12))) buttons |= kL3;
-    if (Down(Key(13))) buttons |= kR3;
-    if (Down(Key(14))) buttons |= kOptions;
-    const bool touchpadLeftKeyDown = Down(Key(15));
-    const bool touchpadRightKeyDown = Down(Key(24));
-    if (touchpadLeftKeyDown || touchpadRightKeyDown) buttons |= kTouchPad;
-    u16 requestedTouchpadX = touchpadRightKeyDown && !touchpadLeftKeyDown
-        ? kTouchpadRightX
-        : kTouchpadLeftX;
-    data->leftStick = {Axis(Key(18), Key(19)), Axis(Key(16), Key(17))};
-    data->rightStick = {Axis(Key(22), Key(23)), Axis(Key(20), Key(21))};
-    data->analogButtons.l2 = Down(Key(10)) ? 255 : 0;
-    data->analogButtons.r2 = Down(Key(11)) ? 255 : 0;
-    ReadXInput(data, buttons, requestedTouchpadX);
-    LoadScript();
-    static const bool scriptOnly = std::getenv("ORBIS_PAD_SCRIPT_ONLY") != nullptr;
-    if (scriptOnly && !script.empty()) {
-        buttons = 0;
+    u16 requestedTouchpadX = kTouchpadLeftX;
+    const LONG exitDialog = *exitDialogFlag;
+    if (exitDialog == 1) {
+        // The exit confirmation dialog is on screen: report a pad with nothing pressed (and skip reading the keyboard, XInput and the
+        // script altogether). The memset above already gives l2 = r2 = 0, no touch contact and buttons = 0.
         data->leftStick = {128, 128};
         data->rightStick = {128, 128};
-        data->analogButtons.l2 = 0;
-        data->analogButtons.r2 = 0;
+    } else {
+        LoadMapping();
+        if (Down(Key(0))) buttons |= kCross;
+        if (Down(Key(1))) buttons |= kCircle;
+        if (Down(Key(2))) buttons |= kSquare;
+        if (Down(Key(3))) buttons |= kTriangle;
+        if (Down(Key(4))) buttons |= kUp;
+        if (Down(Key(5))) buttons |= kDown;
+        if (Down(Key(6))) buttons |= kLeft;
+        if (Down(Key(7))) buttons |= kRight;
+        if (Down(Key(8))) buttons |= kL1;
+        if (Down(Key(9))) buttons |= kR1;
+        if (Down(Key(10))) buttons |= kL2;
+        if (Down(Key(11))) buttons |= kR2;
+        if (Down(Key(12))) buttons |= kL3;
+        if (Down(Key(13))) buttons |= kR3;
+        if (Down(Key(14))) buttons |= kOptions;
+        const bool touchpadLeftKeyDown = Down(Key(15));
+        const bool touchpadRightKeyDown = Down(Key(24));
+        if (touchpadLeftKeyDown || touchpadRightKeyDown) buttons |= kTouchPad;
+        requestedTouchpadX = touchpadRightKeyDown && !touchpadLeftKeyDown
+            ? kTouchpadRightX
+            : kTouchpadLeftX;
+        data->leftStick = {Axis(Key(18), Key(19)), Axis(Key(16), Key(17))};
+        data->rightStick = {Axis(Key(22), Key(23)), Axis(Key(20), Key(21))};
+        data->analogButtons.l2 = Down(Key(10)) ? 255 : 0;
+        data->analogButtons.r2 = Down(Key(11)) ? 255 : 0;
+        ReadXInput(data, buttons, requestedTouchpadX);
+        LoadScript();
+        static const bool scriptOnly = std::getenv("ORBIS_PAD_SCRIPT_ONLY") != nullptr;
+        if (scriptOnly && !script.empty()) {
+            buttons = 0;
+            data->leftStick = {128, 128};
+            data->rightStick = {128, 128};
+            data->analogButtons.l2 = 0;
+            data->analogButtons.r2 = 0;
+        }
+        if (readCount++ == 0) firstRead = now;
+        const auto elapsedMs = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(now - firstRead).count());
+        const ScriptedState scripted = Scripted(elapsedMs);
+        buttons |= scripted.buttons;
+        if (scripted.lx >= 0) data->leftStick.x = static_cast<u8>(scripted.lx);
+        if (scripted.ly >= 0) data->leftStick.y = static_cast<u8>(scripted.ly);
+        if (scripted.rx >= 0) data->rightStick.x = static_cast<u8>(scripted.rx);
+        if (scripted.ry >= 0) data->rightStick.y = static_cast<u8>(scripted.ry);
+        if (exitDialog == 2) {
+            // The dialog has just closed. The button that closed it is usually still held and must not reach the game as a new press:
+            // keep reporting nothing pressed until all buttons are up, then go back to normal.
+            if (buttons == 0) {
+                InterlockedCompareExchange(exitDialogFlag, 0, 2);  // not 0 blindly: a new dialog may have set 1 meanwhile
+            } else {
+                buttons = 0;
+                data->leftStick = {128, 128};
+                data->rightStick = {128, 128};
+                data->analogButtons.l2 = 0;
+                data->analogButtons.r2 = 0;
+            }
+        }
     }
-    const auto now = std::chrono::steady_clock::now();
-    if (readCount++ == 0) firstRead = now;
-    const auto elapsedMs = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(now - firstRead).count());
-    const ScriptedState scripted = Scripted(elapsedMs);
-    buttons |= scripted.buttons;
-    if (scripted.lx >= 0) data->leftStick.x = static_cast<u8>(scripted.lx);
-    if (scripted.ly >= 0) data->leftStick.y = static_cast<u8>(scripted.ly);
-    if (scripted.rx >= 0) data->rightStick.x = static_cast<u8>(scripted.rx);
-    if (scripted.ry >= 0) data->rightStick.y = static_cast<u8>(scripted.ry);
     const bool touchpadButtonDown = (buttons & kTouchPad) != 0;
     bool reportTouchpadButtonDown = false;
     bool touchContactActive = touchpadPhase != TouchpadPhase::Idle;
