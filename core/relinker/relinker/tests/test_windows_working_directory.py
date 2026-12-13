@@ -106,7 +106,7 @@ def main():
     relinker = Path(sys.argv[1]).resolve()
     with tempfile.TemporaryDirectory(prefix='anyps5-working-directory-') as directory:
         work = Path(directory)
-        check(relinker, work, 'console', [])
+        check(relinker, work, 'console', ['--windows-console'])
         check(relinker, work, 'gui', ['--windows-gui'])
         check(relinker, work, 'unicode', [], 'unicode ü日')
     print('Windows working directory integration tests passed')

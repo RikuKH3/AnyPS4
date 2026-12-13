@@ -39,7 +39,7 @@ struct EmulatorSettingsImpl {
             return "Immediate";
         }
         const char* mode = std::getenv("ORBIS_GNM_PRESENT_MODE");
-        return mode != nullptr ? mode : "Fifo";
+        return mode != nullptr && mode[0] != '\0' ? mode : "Mailbox";
     }
     float GetRcasAttenuation() const { return 0.25f; }
     s32 GetGpuId() const { return -1; }

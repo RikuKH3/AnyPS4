@@ -7,11 +7,11 @@
 #include <cstring>
 #include <string>
 
-// ORBIS_LOG=off (or 0) silences every APS5_LOG_* line before it is formatted. The launcher sets it when Diagnostics is off.
+// APS5_LOG_* lines are off unless ORBIS_LOG is set to something other than empty, "off" or "0" (for example ORBIS_LOG=1). The launcher sets it when Diagnostics is on.
 inline bool LoggingEnabled() {
     static const bool enabled = [] {
         const char* value = std::getenv("ORBIS_LOG");
-        return value == nullptr || (std::strcmp(value, "off") != 0 && std::strcmp(value, "0") != 0);
+        return value != nullptr && value[0] != '\0' && std::strcmp(value, "off") != 0 && std::strcmp(value, "0") != 0;
     }();
     return enabled;
 }

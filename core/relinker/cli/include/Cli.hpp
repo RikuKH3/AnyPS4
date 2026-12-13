@@ -22,6 +22,7 @@ struct Args {
     bool autorun = false;
     bool windowsDiagnostics = false;
     bool windowsGui = false;
+    bool windowsConsole = false;
     std::uint32_t unusedFilterLevel = 0;
     std::string inputPath;
     std::string outputPath;

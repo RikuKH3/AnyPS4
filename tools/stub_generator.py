@@ -615,11 +615,11 @@ COMMON_HEADER = """#ifndef CORE_LIBS_ORBIS_COMMON_ORBISHLE_HPP
 
 #define ORBIS_SYSV_ABI __attribute__((sysv_abi))
 
-// ORBIS_LOG=off (or 0) silences the library's own log lines. The launcher sets it when Diagnostics is off.
+// Logging is off unless ORBIS_LOG is set to something other than empty, "off" or "0" (for example ORBIS_LOG=1). The launcher sets it when Diagnostics is on.
 inline bool OrbisLogEnabled() {
     static const bool enabled = [] {
         const char* value = std::getenv("ORBIS_LOG");
-        return value == nullptr || (std::strcmp(value, "off") != 0 && std::strcmp(value, "0") != 0);
+        return value != nullptr && value[0] != '\0' && std::strcmp(value, "off") != 0 && std::strcmp(value, "0") != 0;
     }();
     return enabled;
 }
@@ -668,6 +668,49 @@ bool traceEveryCall() {
     }();
     return enabled;
 }
+
+}
+
+namespace {
+
+// Defaults for the console's system parameters, applied when this library loads, before any reader (the HLE calls, the exit and save
+// dialogs) looks at them:
+//   ORBIS_SYSTEM_PARAM_LANGUAGE unset or empty: a Japanese Windows UI language (LANGID 0x0411) selects 0 (Japanese).
+//   ORBIS_SYSTEM_PARAM_ENTER_BUTTON_ASSIGN unset or empty: Japanese (language 0, however it was chosen) selects 0 (Circle confirms).
+// The values go into the process environment and into this module's C runtime copy, because the readers use both GetEnvironmentVariableW
+// and getenv.
+bool ProcessVariable(const wchar_t* name, wchar_t* buffer, DWORD size) {
+    const DWORD length = GetEnvironmentVariableW(name, buffer, size);
+    return length > 0 && length < size;
+}
+
+void MirrorToCrt(const char* name, const wchar_t* wide) {
+    if (std::getenv(name) != nullptr) return;
+    char narrow[16] = {};
+    for (int index = 0; index < 15 && wide[index] != 0; ++index) narrow[index] = static_cast<char>(wide[index]);
+    _putenv_s(name, narrow);
+}
+
+void ApplySystemDefaults() {
+    wchar_t language[16] = {};
+    if (!ProcessVariable(L"ORBIS_SYSTEM_PARAM_LANGUAGE", language, 16) && GetUserDefaultUILanguage() == 0x0411) {
+        SetEnvironmentVariableW(L"ORBIS_SYSTEM_PARAM_LANGUAGE", L"0");
+        language[0] = L'0';
+        language[1] = 0;
+    }
+    if (language[0] != 0) MirrorToCrt("ORBIS_SYSTEM_PARAM_LANGUAGE", language);
+    if (language[0] == L'0' && language[1] == 0) {
+        wchar_t enter[16] = {};
+        if (!ProcessVariable(L"ORBIS_SYSTEM_PARAM_ENTER_BUTTON_ASSIGN", enter, 16)) {
+            SetEnvironmentVariableW(L"ORBIS_SYSTEM_PARAM_ENTER_BUTTON_ASSIGN", L"0");
+            enter[0] = L'0';
+            enter[1] = 0;
+        }
+        MirrorToCrt("ORBIS_SYSTEM_PARAM_ENTER_BUTTON_ASSIGN", enter);
+    }
+}
+
+[[maybe_unused]] const bool systemDefaultsApplied = (ApplySystemDefaults(), true);
 
 }
 

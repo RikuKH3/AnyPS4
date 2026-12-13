@@ -375,7 +375,8 @@ bool LaunchTitle(Settings& settings, HANDLE* process, const std::function<void(c
     if (swscanf(settings.resolution.c_str(), L"%ux%u", &windowWidth, &windowHeight) != 2) windowWidth = windowHeight = 0;
     environment.emplace_back(L"ORBIS_WINDOW_WIDTH", windowWidth != 0 ? std::to_wstring(windowWidth) : std::wstring());
     environment.emplace_back(L"ORBIS_WINDOW_HEIGHT", windowHeight != 0 ? std::to_wstring(windowHeight) : std::wstring());
-    environment.emplace_back(L"ORBIS_WINDOW_BORDERLESS", settings.borderless ? L"1" : L"");
+    // The game starts borderless when the variable is missing, so "windowed" has to be sent explicitly.
+    environment.emplace_back(L"ORBIS_WINDOW_BORDERLESS", settings.borderless ? L"1" : L"0");
     const int saveSlot = settings.saveSlot >= 1 && settings.saveSlot <= launcher::kSaveSlotCount ? settings.saveSlot : 1;
     environment.emplace_back(L"ORBIS_SAVE_SLOT", std::to_wstring(saveSlot));
     environment.emplace_back(L"ORBIS_SAVE_PROMPT", settings.askSaveSlot ? L"1" : L"");
@@ -386,7 +387,8 @@ bool LaunchTitle(Settings& settings, HANDLE* process, const std::function<void(c
     // Diagnostics off means no logging at all: the renderer and NGS2 log level is off, the libraries do not format their
     // own lines (ORBIS_LOG), and the game's output is discarded: no log file, no console window.
     environment.emplace_back(L"ORBIS_GNM_LOG", settings.diagnostics ? L"info" : L"off");
-    environment.emplace_back(L"ORBIS_LOG", settings.diagnostics ? L"" : L"off");
+    // Logging in the libraries is off unless ORBIS_LOG is set, so Diagnostics on has to set it.
+    environment.emplace_back(L"ORBIS_LOG", settings.diagnostics ? L"1" : L"off");
     std::wstring logFile;
     if (settings.diagnostics) {
         std::error_code logError;

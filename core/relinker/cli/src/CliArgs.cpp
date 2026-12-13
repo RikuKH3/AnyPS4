@@ -8,7 +8,7 @@
 namespace Cli {
 
 const char* Usage() {
-    return "Usage: relinker [--help] [--windows | --macos] [--windows-diagnostics] [--windows-gui] [--skip-syscall-check | --trap-sdk-syscall-stubs] [--skip-sce-module | --sce-module-path <path>] [--exclude-sce-module <file>]... [--module-dir <dir>]... [--guest-dir <dir>] [--to-intel] [--to-rosetta] [unused-filter=0|1|2] [--registry] [--rpath <path>] [--lazy-binding] [--autorun] <input.elf> <output.elf>\n"
+    return "Usage: relinker [--help] [--windows | --macos] [--windows-diagnostics] [--windows-gui | --windows-console] [--skip-syscall-check | --trap-sdk-syscall-stubs] [--skip-sce-module | --sce-module-path <path>] [--exclude-sce-module <file>]... [--module-dir <dir>]... [--guest-dir <dir>] [--to-intel] [--to-rosetta] [unused-filter=0|1|2] [--registry] [--rpath <path>] [--lazy-binding] [--autorun] <input.elf> <output.elf>\n"
            "Example: relinker input.elf output.elf";
 }
 
@@ -73,6 +73,8 @@ Args ParseArgs(int argc, char* argv[]) {
             args.windowsDiagnostics = true;
         } else if (arg == "--windows-gui") {
             args.windowsGui = true;
+        } else if (arg == "--windows-console") {
+            args.windowsConsole = true;
         } else if (arg.rfind("--", 0) == 0 || arg == "unused-filter") {
             throw std::runtime_error("unknown option: " + arg);
         } else if (args.inputPath.empty()) {
@@ -113,6 +115,12 @@ Args ParseArgs(int argc, char* argv[]) {
 
     if (args.windowsGui && !args.toWindows)
         throw std::runtime_error("--windows-gui requires --windows");
+    if (args.windowsConsole && !args.toWindows)
+        throw std::runtime_error("--windows-console requires --windows");
+    if (args.windowsGui && args.windowsConsole)
+        throw std::runtime_error("--windows-gui conflicts with --windows-console");
+    // Windows executables use the GUI subsystem by default, so no console window opens; --windows-console selects the console subsystem.
+    if (args.toWindows && !args.windowsConsole) args.windowsGui = true;
 
     if (!args.showHelp && (args.inputPath.empty() || args.outputPath.empty()))
         throw std::runtime_error(Usage());

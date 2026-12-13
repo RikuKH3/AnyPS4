@@ -327,7 +327,11 @@ volatile LONG* exitDialogFlag = nullptr;
 volatile LONG* ResolveExitDialogFlag() {
     static volatile LONG never = 0;
     using FlagFunction = volatile LONG* (*)();
-    if (const HMODULE videoOut = GetModuleHandleW(L"libSceVideoOut.prx")) {
+    HMODULE videoOut = GetModuleHandleW(L"libSceVideoOut.prx");
+    if (videoOut == nullptr) {
+        videoOut = GetModuleHandleW(L"libSceVideoOut.dll");
+    }
+    if (videoOut != nullptr) {
         const auto function = reinterpret_cast<FlagFunction>(reinterpret_cast<void*>(GetProcAddress(videoOut, "OrbisVideoOutExitDialogFlag")));
         if (function != nullptr) return function();
     }

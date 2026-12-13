@@ -115,6 +115,14 @@ struct State {
 
 constexpr UINT kTitleMessage = WM_APP + 1;
 
+// Without ORBIS_LOG nothing is logged, so the console window of a console-subsystem executable has nothing to show: detach from it.
+// (A GUI-subsystem executable, relinker --windows-gui, never gets one, which also avoids the brief flash while the process starts.)
+bool HideConsoleWhenQuiet() {
+    if (!OrbisLogEnabled()) FreeConsole();
+    return true;
+}
+[[maybe_unused]] const bool consoleHandled = HideConsoleWhenQuiet();
+
 State& Global() {
     static auto* state = new State();
     return *state;
@@ -652,6 +660,76 @@ bool ConfirmExit(HWND window) {
 constexpr UINT_PTR kTimerExitCombo = 2;  // polls the gamepad quit combo on the game window
 constexpr UINT kExitComboPollMs = 50;
 
+// Alt+Enter: switches the game window between borderless fullscreen (a popup window covering the whole monitor it is on) and the
+// regular windowed mode. The windowed placement (position, size, maximized state) is remembered and restored. The window is only
+// restyled and moved: the GPU swapchain notices the new client size by itself (out-of-date/suboptimal -> recreated).
+void ToggleBorderlessFullscreen(HWND window) {
+    static bool havePlacement = false;
+    static WINDOWPLACEMENT windowedPlacement{};
+    static LONG_PTR windowedStyle = WS_OVERLAPPEDWINDOW | WS_VISIBLE;
+    static LONG_PTR windowedExStyle = 0;
+
+    const bool fullscreen = (GetWindowLongPtrW(window, GWL_STYLE) & WS_POPUP) != 0;  // the window may have started borderless
+    if (!fullscreen) {
+        MONITORINFO monitor{};
+        monitor.cbSize = sizeof monitor;
+        if (!GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST), &monitor)) return;
+        const LONG_PTR style = GetWindowLongPtrW(window, GWL_STYLE);
+        windowedPlacement = {};
+        windowedPlacement.length = sizeof windowedPlacement;
+        havePlacement = (style & WS_POPUP) == 0 && GetWindowPlacement(window, &windowedPlacement) != FALSE;
+        if ((style & WS_POPUP) == 0) windowedStyle = style;
+        windowedExStyle = GetWindowLongPtrW(window, GWL_EXSTYLE);
+        SetWindowLongPtrW(window, GWL_STYLE, (style & ~static_cast<LONG_PTR>(WS_OVERLAPPEDWINDOW)) | WS_POPUP | WS_VISIBLE);
+        SetWindowPos(window, HWND_TOP, monitor.rcMonitor.left, monitor.rcMonitor.top, monitor.rcMonitor.right - monitor.rcMonitor.left,
+                     monitor.rcMonitor.bottom - monitor.rcMonitor.top, SWP_FRAMECHANGED | SWP_NOOWNERZORDER | SWP_SHOWWINDOW);
+        Log("Alt+Enter: borderless fullscreen");
+    } else {
+        SetWindowLongPtrW(window, GWL_STYLE, (windowedStyle & ~static_cast<LONG_PTR>(WS_POPUP)) | WS_OVERLAPPEDWINDOW | WS_VISIBLE);
+        if (havePlacement) {
+            SetWindowPlacement(window, &windowedPlacement);
+            SetWindowPos(window, nullptr, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
+        } else {
+            // The game started borderless (ORBIS_WINDOW_BORDERLESS), so there is no windowed placement yet: use a centered window at
+            // the video aspect ratio, taking up to 80% of the work area of the monitor.
+            MONITORINFO monitor{};
+            monitor.cbSize = sizeof monitor;
+            GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST), &monitor);
+            const RECT work = monitor.rcWork;
+            u32 videoWidth = 0;
+            u32 videoHeight = 0;
+            {
+                auto& state = Global();
+                std::lock_guard guard(state.lock);
+                videoWidth = state.windowWidth;
+                videoHeight = state.windowHeight;
+            }
+            if (videoWidth == 0 || videoHeight == 0) {
+                videoWidth = 1920;
+                videoHeight = 1080;
+            }
+            RECT frame{0, 0, 0, 0};
+            AdjustWindowRectEx(&frame, WS_OVERLAPPEDWINDOW, FALSE, static_cast<DWORD>(windowedExStyle));
+            const double frameWidth = frame.right - frame.left;
+            const double frameHeight = frame.bottom - frame.top;
+            double clientWidth = (work.right - work.left) * 0.8 - frameWidth;
+            double clientHeight = clientWidth * videoHeight / videoWidth;
+            const double maxHeight = (work.bottom - work.top) * 0.8 - frameHeight;
+            if (clientHeight > maxHeight) {
+                clientHeight = maxHeight;
+                clientWidth = clientHeight * videoWidth / videoHeight;
+            }
+            const int outerWidth = static_cast<int>(clientWidth + frameWidth);
+            const int outerHeight = static_cast<int>(clientHeight + frameHeight);
+            const int x = work.left + ((work.right - work.left) - outerWidth) / 2;
+            const int y = work.top + ((work.bottom - work.top) - outerHeight) / 2;
+            SetWindowPos(window, HWND_NOTOPMOST, x, y, outerWidth, outerHeight, SWP_FRAMECHANGED | SWP_NOOWNERZORDER | SWP_SHOWWINDOW);
+        }
+        Log("Alt+Enter: windowed");
+    }
+    InvalidateRect(window, nullptr, FALSE);
+}
+
 LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
     switch (message) {
     case WM_PAINT:
@@ -676,6 +754,17 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM wParam, LPARA
             PostMessageW(window, WM_CLOSE, 0, 0);
             return 0;
         }
+        return DefWindowProcW(window, message, wParam, lParam);
+    case WM_SYSKEYDOWN:
+        // Alt+Enter toggles borderless fullscreen / windowed. Auto-repeat (bit 30 of lParam) is ignored so holding the keys does not
+        // flicker between the modes. Not while the exit confirmation dialog is open.
+        if (wParam == VK_RETURN && (lParam & (1 << 29)) != 0) {
+            if ((lParam & (1 << 30)) == 0 && exitDialogOpen == 0) ToggleBorderlessFullscreen(window);
+            return 0;
+        }
+        return DefWindowProcW(window, message, wParam, lParam);
+    case WM_SYSCHAR:
+        if (wParam == VK_RETURN) return 0;  // no "ding" for Alt+Enter
         return DefWindowProcW(window, message, wParam, lParam);
     case WM_TIMER:
         if (wParam == kTimerExitCombo) {
@@ -733,7 +822,10 @@ void WindowThread(u32 width, u32 height) {
     const int screenHeight = GetSystemMetrics(SM_CYSCREEN);
     const u32 requestedWidth = EnvironmentNumber("ORBIS_WINDOW_WIDTH");
     const u32 requestedHeight = EnvironmentNumber("ORBIS_WINDOW_HEIGHT");
-    const bool borderless = EnvironmentNumber("ORBIS_WINDOW_BORDERLESS") != 0;
+    // Borderless fullscreen unless ORBIS_WINDOW_BORDERLESS is set to 0 (empty or unset gives the default: borderless).
+    wchar_t borderlessText[16] = {};
+    const DWORD borderlessLength = GetEnvironmentVariableW(L"ORBIS_WINDOW_BORDERLESS", borderlessText, 16);
+    const bool borderless = borderlessLength == 0 || borderlessLength >= 16 || std::wcstoul(borderlessText, nullptr, 10) != 0;
     DWORD style = WS_OVERLAPPEDWINDOW;
     int x = CW_USEDEFAULT;
     int y = CW_USEDEFAULT;
