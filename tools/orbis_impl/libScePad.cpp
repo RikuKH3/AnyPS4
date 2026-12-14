@@ -139,6 +139,29 @@ std::string ExecutableDirectory() {
     return slash == std::string::npos ? std::string(".") : path.substr(0, slash);
 }
 
+// Creates every missing directory in the path of a file (the file itself is not touched).
+void CreateParentDirectories(const std::string& filePath) {
+    for (std::size_t i = 1; i < filePath.size(); ++i) {
+        if (filePath[i] != '\\' && filePath[i] != '/') continue;
+        if (filePath[i - 1] == ':') continue;  // skip the drive root, e.g. C:
+        CreateDirectoryA(filePath.substr(0, i).c_str(), nullptr);  // fails harmlessly if it already exists
+    }
+}
+
+// Writes a pad.ini holding the default mapping. Returns false if the file could not be created.
+bool CreateDefaultConfig(const std::string& path, const anyps4::PadBinding* bindings, std::size_t count) {
+    CreateParentDirectories(path);
+    std::ofstream file(path, std::ios::out | std::ios::trunc);
+    if (!file) return false;
+    file << "[pad]\n";
+    file << "xinput=1\n";
+    for (std::size_t k = 0; k < count && k < mapping.keys.size(); ++k) {
+        file << bindings[k].setting << "=" << anyps4::PadKeyName_(bindings[k].defaultKey) << "\n";
+    }
+    file.flush();
+    return static_cast<bool>(file);
+}
+
 void LoadMapping() {
     if (mapping.loaded) return;
     mapping.loaded = true;
@@ -148,8 +171,12 @@ void LoadMapping() {
     const char* configured = std::getenv("ORBIS_PAD_CONFIG");
     const std::string path = configured != nullptr ? std::string(configured) : ExecutableDirectory() + "\\anyps4\\pad.ini";
     if (GetFileAttributesA(path.c_str()) == INVALID_FILE_ATTRIBUTES) {
-        ORBIS_LOG_STDERR("[Pad] no %s: default keyboard mapping, XInput on\n", path.c_str());
-        return;
+        if (CreateDefaultConfig(path, bindings, count)) {
+            ORBIS_LOG_STDERR("[Pad] no %s: created it with the default mapping\n", path.c_str());
+        } else {
+            ORBIS_LOG_STDERR("[Pad] no %s and it could not be created: default keyboard mapping, XInput on\n", path.c_str());
+            return;
+        }
     }
     char value[64];
     for (std::size_t k = 0; k < count && k < mapping.keys.size(); ++k) {

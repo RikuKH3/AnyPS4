@@ -735,8 +735,21 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM wParam, LPARA
     case WM_PAINT:
         PaintLast(window);
         return 0;
-    case WM_ERASEBKGND:
+    case WM_ERASEBKGND: {
+        // Paint the background black. Returning 1 without painting left the client area at the system default (white) until the first
+        // frame arrived, which showed up as a short white flash at startup. Only when the GDI path is already showing a converted
+        // frame (it repaints the whole client area itself) is the erase skipped, to avoid flicker while resizing.
+        auto& state = Global();
+        std::unique_lock guard(state.lock, std::try_to_lock);
+        if (guard.owns_lock()) {
+            if (!state.directPresentation && state.stagingValid) return 1;
+            guard.unlock();
+        }
+        RECT client{};
+        GetClientRect(window, &client);
+        FillRect(reinterpret_cast<HDC>(wParam), &client, static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));
         return 1;
+    }
     case kTitleMessage: {
         std::wstring title;
         {
@@ -812,6 +825,7 @@ void WindowThread(u32 width, u32 height) {
     windowClass.lpfnWndProc = WindowProcedure;
     windowClass.hInstance = GetModuleHandleW(nullptr);
     windowClass.hCursor = LoadCursorW(nullptr, MAKEINTRESOURCEW(32512));
+    windowClass.hbrBackground = static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH));  // no white default background before the first frame
     windowClass.lpszClassName = L"AnyPS4VideoOut";
     RegisterClassW(&windowClass);
     if (HMODULE user32 = GetModuleHandleW(L"user32.dll")) {
