@@ -781,13 +781,13 @@ void CreateControls() {
     AddButton(kPageSettings, L"Import Saves", 256, 212, 88, 30, kIdImportSaves);
 
     AddCard(kPageSettings, 24, 264, 340, 216, L"GAME AND DISCORD");
-    AddLabel(kPageSettings, 44, 300, 92, 28, L"Text language", ui::kFontSmall, ui::kText);
-    for (int k = 0; k < 2; ++k) AddButton(kPageSettings, loc::NativeLanguageName(kLanguageValues[k]), 140 + k * 102, 300, 98, 28, kIdLanguageBase + k);
-    AddLabel(kPageSettings, 44, 334, 92, 28, L"Confirm button", ui::kFontSmall, ui::kText);
-    for (int k = 0; k < 2; ++k) AddButton(kPageSettings, kConfirmButtonCaptions[k], 140 + k * 102, 334, 98, 28, kIdConfirmButtonBase + k);
+    AddLabel(kPageSettings, 44, 300, 100, 28, L"System language", ui::kFontSmall, ui::kText);
+    for (int k = 0; k < 2; ++k) AddButton(kPageSettings, loc::NativeLanguageName(kLanguageValues[k]), 164 + k * 92, 300, 88, 28, kIdLanguageBase + k);
+    AddLabel(kPageSettings, 44, 334, 100, 28, L"Confirm button", ui::kFontSmall, ui::kText);
+    for (int k = 0; k < 2; ++k) AddButton(kPageSettings, kConfirmButtonCaptions[k], 164 + k * 92, 334, 88, 28, kIdConfirmButtonBase + k);
     AddCheckbox(kPageSettings, L"Discord Rich Presence while the game runs", 44, 374, 300, kIdDiscord, g_settings.discordEnabled);
     AddLabel(kPageSettings, 44, 406, 300, 20, L"Discord application id (discord.com/developers)");
-    AddField(kPageSettings, g_settings.discordClientId, 44, 426, 300, 30, kIdDiscordId);
+    AddField(kPageSettings, g_settings.discordClientId, 44, 426, 299, 30, kIdDiscordId);
 
     AddCard(kPageSettings, 376, 112, 340, 368, L"GRAPHICS");
     AddLabel(kPageSettings, 396, 146, 88, 28, L"Present mode", ui::kFontSmall, ui::kText);

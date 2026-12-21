@@ -89,7 +89,7 @@ inline const Entry* Entries(std::size_t& count) {
         {L"Open folder", L"フォルダーを開く"},
         {L"Export Saves", L"エクスポート"},
         {L"Import Saves", L"インポート"},
-        {L"Text language", L"文字言語"},
+        {L"System language", L"システム言語"},
         {L"Confirm button", L"決定ボタン"},
         {L"Cross", L"✕ボタン"},
         {L"Circle", L"○ボタン"},
