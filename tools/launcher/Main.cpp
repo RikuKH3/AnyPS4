@@ -785,9 +785,9 @@ void CreateControls() {
     for (int k = 0; k < 2; ++k) AddButton(kPageSettings, loc::NativeLanguageName(kLanguageValues[k]), 146 + k * 101, 300, 97, 28, kIdLanguageBase + k);
     AddLabel(kPageSettings, 44, 334, 100, 28, L"Confirm button", ui::kFontSmall, ui::kText);
     for (int k = 0; k < 2; ++k) AddButton(kPageSettings, kConfirmButtonCaptions[k], 146 + k * 101, 334, 97, 28, kIdConfirmButtonBase + k);
-    AddCheckbox(kPageSettings, L"Discord Rich Presence while the game runs", 44, 374, 300, kIdDiscord, g_settings.discordEnabled);
-    AddLabel(kPageSettings, 44, 406, 300, 20, L"Discord application id (discord.com/developers)");
-    AddField(kPageSettings, g_settings.discordClientId, 44, 426, 299, 30, kIdDiscordId);
+    AddCheckbox(kPageSettings, L"Discord Rich Presence while the game runs", 44, 373, 300, kIdDiscord, g_settings.discordEnabled);
+    AddLabel(kPageSettings, 44, 404, 300, 20, L"Discord application id (discord.com/developers)");
+    AddField(kPageSettings, g_settings.discordClientId, 44, 427, 299, 36, kIdDiscordId);
 
     AddCard(kPageSettings, 376, 112, 340, 368, L"GRAPHICS");
     AddLabel(kPageSettings, 396, 146, 88, 28, L"Present mode", ui::kFontSmall, ui::kText);

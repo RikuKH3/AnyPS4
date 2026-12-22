@@ -94,7 +94,7 @@ inline const Entry* Entries(std::size_t& count) {
         {L"Cross", L"✕ボタン"},
         {L"Circle", L"○ボタン"},
         {L"Discord Rich Presence while the game runs", L"プレイ中にDiscord Rich Presenceを表示"},
-        {L"Discord application id (discord.com/developers)", L"DiscordアプリID（discord.com/developers）"},
+        {L"Discord application id (discord.com/developers)", L"DiscordアプリID (discord.com/developers)"},
         {L"Present mode", L"表示モード"},
         {L"Frame limit", L"フレーム制限"},
         {L"Window Size (Output)", L"ウィンドウサイズ（出力）"},
