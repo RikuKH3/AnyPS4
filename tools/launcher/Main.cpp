@@ -774,26 +774,26 @@ void CreateControls() {
 
     AddCard(kPageSettings, 24, 112, 340, 140, L"PATHS AND SAVES");
     AddLabel(kPageSettings, 44, 146, 300, 18, L"Game folder");
-    AddField(kPageSettings, g_settings.installDirectory, 44, 168, 190, 36, kIdInstallDir);
-    AddButton(kPageSettings, L"Browse...", 242, 168, 102, 36, kIdInstallBrowse);
-    AddButton(kPageSettings, L"Open folder", 44, 212, 116, 30, kIdOpenFolder + 1000);
-    AddButton(kPageSettings, L"Export Saves", 164, 212, 88, 30, kIdExportSaves);
-    AddButton(kPageSettings, L"Import Saves", 256, 212, 88, 30, kIdImportSaves);
+    AddField(kPageSettings, g_settings.installDirectory, 44, 168, 198, 36, kIdInstallDir);
+    AddButton(kPageSettings, L"Browse...", 247, 168, 97, 36, kIdInstallBrowse);
+    AddButton(kPageSettings, L"Open folder", 44, 212, 98, 30, kIdOpenFolder + 1000);
+    AddButton(kPageSettings, L"Export Saves", 146, 212, 97, 30, kIdExportSaves);
+    AddButton(kPageSettings, L"Import Saves", 247, 212, 97, 30, kIdImportSaves);
 
     AddCard(kPageSettings, 24, 264, 340, 216, L"GAME AND DISCORD");
     AddLabel(kPageSettings, 44, 300, 100, 28, L"System language", ui::kFontSmall, ui::kText);
-    for (int k = 0; k < 2; ++k) AddButton(kPageSettings, loc::NativeLanguageName(kLanguageValues[k]), 164 + k * 92, 300, 88, 28, kIdLanguageBase + k);
+    for (int k = 0; k < 2; ++k) AddButton(kPageSettings, loc::NativeLanguageName(kLanguageValues[k]), 146 + k * 101, 300, 97, 28, kIdLanguageBase + k);
     AddLabel(kPageSettings, 44, 334, 100, 28, L"Confirm button", ui::kFontSmall, ui::kText);
-    for (int k = 0; k < 2; ++k) AddButton(kPageSettings, kConfirmButtonCaptions[k], 164 + k * 92, 334, 88, 28, kIdConfirmButtonBase + k);
+    for (int k = 0; k < 2; ++k) AddButton(kPageSettings, kConfirmButtonCaptions[k], 146 + k * 101, 334, 97, 28, kIdConfirmButtonBase + k);
     AddCheckbox(kPageSettings, L"Discord Rich Presence while the game runs", 44, 374, 300, kIdDiscord, g_settings.discordEnabled);
     AddLabel(kPageSettings, 44, 406, 300, 20, L"Discord application id (discord.com/developers)");
     AddField(kPageSettings, g_settings.discordClientId, 44, 426, 299, 30, kIdDiscordId);
 
     AddCard(kPageSettings, 376, 112, 340, 368, L"GRAPHICS");
     AddLabel(kPageSettings, 396, 146, 88, 28, L"Present mode", ui::kFontSmall, ui::kText);
-    for (int k = 0; k < 3; ++k) AddButton(kPageSettings, kPresentCaptions[k], 488 + k * 70, 146, 66, 28, kIdPresentBase + k);
+    for (int k = 0; k < 3; ++k) AddButton(kPageSettings, kPresentCaptions[k], 481 + k * 73, 146, 69, 28, kIdPresentBase + k);
     AddLabel(kPageSettings, 396, 180, 88, 28, L"Frame limit", ui::kFontSmall, ui::kText);
-    for (int k = 0; k < 2; ++k) AddButton(kPageSettings, kFpsCaptions[k], 488 + k * 70, 180, 66, 28, kIdFpsBase + k);
+    for (int k = 0; k < 2; ++k) AddButton(kPageSettings, kFpsCaptions[k], 481 + k * 73, 180, 69, 28, kIdFpsBase + k);
     AddLabel(kPageSettings, 396, 211, 300, 20, L"Window Size (Output)", ui::kFontSmall, ui::kText);
     AddButton(kPageSettings, kResolutionCaptions[ResolutionIndex()], 396, 234, 300, 28, kIdResolution);
     AddLabel(kPageSettings, 396, 264, 300, 36, L"Scales display window. Internal game render stays 1080p.", ui::kFontSmall, ui::kMuted, DT_LEFT | DT_TOP | DT_WORDBREAK);
