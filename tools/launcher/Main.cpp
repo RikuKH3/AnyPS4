@@ -201,7 +201,13 @@ std::wstring BrowseFolder(const std::wstring& title) {
 }
 
 void ReadControlsIntoSettings() {
-    g_settings.installDirectory = WindowText(Control(kIdInstallDir));
+    // Keep the last valid folder while the field holds a path that does not exist.
+    const std::wstring installDirectory = WindowText(Control(kIdInstallDir));
+    std::error_code error;
+    if (std::filesystem::is_directory(installDirectory, error)) {
+        g_settings.installDirectory = installDirectory;
+        g_settings.executable = (std::filesystem::path(installDirectory) / L"witch.exe").wstring();
+    }
     g_settings.xinput = g_checked[kIdXInput];
     g_settings.borderless = g_checked[kIdBorderless];
     g_settings.discordEnabled = g_checked[kIdDiscord];
@@ -334,6 +340,9 @@ void RefreshStatus() {
     SetWindowTextW(Control(kIdSteam), loc::Tr(g_onSteam ? L"Update Steam entry" : L"Add to Steam"));
     EnableWindow(Control(kIdPlay), g_installed ? TRUE : FALSE);
 	EnableWindow(Control(kIdOpenFolder), g_installed);
+    // Settings page: these need the install folder itself, not a finished install.
+    const BOOL hasInstallFolder = std::filesystem::is_directory(WindowText(Control(kIdInstallDir)), error) ? TRUE : FALSE;
+    for (const int id : {kIdOpenFolder + 1000, kIdExportSaves, kIdImportSaves}) EnableWindow(Control(id), hasInstallFolder);
     InvalidateRect(Control(kIdPlay), nullptr, FALSE);
     InvalidateRect(g_window, nullptr, FALSE);
 }
@@ -591,11 +600,13 @@ void AddToSteam() {
 void Install() {
     if (g_installing) return;
     ReadControlsIntoSettings();
-    if (g_settings.installDirectory.empty() && !g_settings.gameDirectory.empty()) {
-        g_settings.installDirectory = SuggestInstallDirectory(g_settings.gameDirectory);
-        SetWindowTextW(Control(kIdInstallDir), g_settings.installDirectory.c_str());
+    // The field may name a folder that does not exist yet, so read it directly.
+    std::wstring installDirectory = WindowText(Control(kIdInstallDir));
+    if (installDirectory.empty() && !g_settings.gameDirectory.empty()) {
+        installDirectory = SuggestInstallDirectory(g_settings.gameDirectory);
+        SetWindowTextW(Control(kIdInstallDir), installDirectory.c_str());
     }
-    if (g_settings.gameDirectory.empty() || g_settings.installDirectory.empty()) {
+    if (g_settings.gameDirectory.empty() || installDirectory.empty()) {
         AppendLog(loc::Tr(L"Choose the game folder (with eboot.bin) and the install folder first."));
         return;
     }
@@ -606,13 +617,20 @@ void Install() {
     {
         std::error_code error;
         const auto game = std::filesystem::weakly_canonical(g_settings.gameDirectory, error);
-        const auto install = std::filesystem::weakly_canonical(g_settings.installDirectory, error);
+        const auto install = std::filesystem::weakly_canonical(installDirectory, error);
         const auto rel = install.lexically_relative(game);
         if (install == game || (!rel.empty() && rel.native().rfind(L"..", 0) != 0)) {
             AppendLog(loc::Tr(L"The install folder must be outside the game folder: app0 becomes a junction to the game, and the game files are never copied."));
             return;
         }
     }
+    std::error_code createError;
+    std::filesystem::create_directories(installDirectory, createError);
+    if (!std::filesystem::is_directory(installDirectory, createError)) {
+        AppendLog(loc::Fmt(L"Cannot create the install folder {0}", {installDirectory}));
+        return;
+    }
+    ReadControlsIntoSettings();
     launcher::SaveSettings(g_settings);
     g_installing = true;
     EnableWindow(Control(kIdInstall), FALSE);

@@ -321,7 +321,7 @@ namespace launcher {
         IniFile ini(file);
 
         settings.installDirectory = ReadString(ini, L"install", L"CUSA02799");
-        settings.executable = ReadString(ini, L"executable", L"CUSA02799\\witch.exe");
+        settings.executable = ReadString(ini, L"executable", settings.installDirectory + L"\\witch.exe");
         settings.presentMode = ReadString(ini, L"present", L"Mailbox");
         settings.fpsCap = ReadInt(ini, L"fps_cap", 60);
         settings.validation = ReadInt(ini, L"validation", 0) != 0;

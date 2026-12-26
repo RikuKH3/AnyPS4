@@ -16,8 +16,10 @@
 #include <chrono>
 #include <cstdlib>
 #include <ctime>
+#include <cstring>
 #include <cwchar>
 #include <filesystem>
+#include <fstream>
 #include <string>
 
 namespace anyps4::slotpicker {
@@ -64,13 +66,14 @@ struct Strings {
     const wchar_t* empty;
     const wchar_t* saved;
     const wchar_t* savedFormat;
+    const wchar_t* clearData;
     bool japanese;
 };
 
 inline const Strings kEnglish = {L"Save Manager", L"Save data", L"Where do you want to save your progress?\nThe other slots stay as they are.", L"Save Slot %d",
-                                 L"active", L"Cancel", L"Empty", L"Saved", L"Saved %d/%m/%Y %H:%M", false};
+                                 L"active", L"Cancel", L"Empty", L"Saved", L"Saved %d/%m/%Y %H:%M", L"CLEAR DATA", false};
 inline const Strings kJapanese = {L"セーブマネージャー", L"セーブデータ", L"ここまでの進行状況をどのスロットにセーブしますか？\nほかのスロットはそのまま残ります。",
-                                  L"セーブスロット%d", L"使用中", L"キャンセル", L"空き", L"保存済み", L"保存日時：%Y/%m/%d %H:%M", true};
+                                  L"セーブスロット%d", L"使用中", L"キャンセル", L"空き", L"保存済み", L"保存日時：%Y/%m/%d %H:%M", L"クリアデータ", true};
 
 struct Shared {
     std::atomic<int> state{kIdle};
@@ -88,6 +91,7 @@ struct Window {
     HWND previous = nullptr;
     const Strings* text = &kEnglish;
     std::wstring status[kSlotCount];
+    bool cleared[kSlotCount] = {};
     int active = 1;
     int focus = 0;
     int result = 0;
@@ -113,7 +117,27 @@ inline RECT MakeRect(int x, int y, int width, int height) {
     return RECT{S(x), S(y), S(x + width), S(y + height)};
 }
 
-inline std::wstring DescribeSlot(const fs::path& slotDirectory) {
+// True when the detail text of anyps4.param (UTF-8, offset 0x100) starts with "All Chapters Clear" (any letter case) or "全章クリア".
+inline bool IsClearSave(const fs::path& marker) {
+    constexpr std::streamoff kDetailOffset = 0x100;
+    constexpr char kEnglishMark[] = "all chapters clear";
+    constexpr char kJapaneseMark[] = "全章クリア";
+    std::ifstream file(marker, std::ios::binary);
+    if (!file || !file.seekg(kDetailOffset)) return false;
+    char head[32] = {};
+    file.read(head, sizeof head);
+    if (std::strncmp(head, kJapaneseMark, sizeof kJapaneseMark - 1) == 0) return true;
+    for (std::size_t i = 0; i < sizeof kEnglishMark - 1; ++i) {
+        const char c = head[i] >= 'A' && head[i] <= 'Z' ? static_cast<char>(head[i] - 'A' + 'a') : head[i];
+        if (c != kEnglishMark[i]) return false;
+    }
+    return true;
+}
+
+// Returns the date/time status of the slot's newest save. cleared tells whether that same save is a clear save.
+inline std::wstring DescribeSlot(const fs::path& slotDirectory, bool& cleared) {
+    cleared = false;
+    fs::path newestMarker;
     std::error_code error;
     fs::file_time_type newest{};
     bool found = false;
@@ -128,12 +152,14 @@ inline std::wstring DescribeSlot(const fs::path& slotDirectory) {
             if (timeError) continue;
             if (!found || time > newest) {
                 newest = time;
+                newestMarker = marker;
                 found = true;
             }
         }
     }
     const Strings& text = *g_window.text;
     if (!found) return text.empty;
+    cleared = IsClearSave(newestMarker);
     // file_time_type -> system_clock without clock_cast (not available in every standard library).
     const auto systemTime = std::chrono::time_point_cast<std::chrono::system_clock::duration>(newest - fs::file_time_type::clock::now() + std::chrono::system_clock::now());
     const std::time_t stamp = std::chrono::system_clock::to_time_t(systemTime);
@@ -208,7 +234,7 @@ inline void Paint(HDC target, const RECT& client) {
     FillRect(dc, &whole, background);
     DeleteObject(background);
     DrawLine(dc, text.title, MakeRect(24, 14, 392, 42), g_window.fontTitle, kText, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-    DrawLine(dc, text.question, MakeRect(24, 56, 392, 40), g_window.fontSmall, kMuted, DT_LEFT | DT_TOP | DT_WORDBREAK);
+    DrawLine(dc, text.question, MakeRect(24, 51, 392, 40), g_window.fontSmall, kMuted, DT_LEFT | DT_TOP | DT_WORDBREAK);
     for (int k = 0; k < kSlotCount; ++k) {
         const RECT row = RowRect(k);
         const bool focused = g_window.focus == k;
@@ -229,7 +255,9 @@ inline void Paint(HDC target, const RECT& client) {
         }
         RECT status = row;
         status.right -= S(16);
-        DrawLine(dc, g_window.status[k], status, g_window.fontSmall, g_window.status[k] == text.empty ? kDisabled : kMuted, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+        // The "active" tag above is placed using the date/time width; only the text drawn here changes for a clear save.
+        const std::wstring shown = g_window.cleared[k] ? std::wstring(text.clearData) : g_window.status[k];
+        DrawLine(dc, shown, status, g_window.fontSmall, g_window.status[k] == text.empty ? kDisabled : kMuted, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
     }
     const RECT cancel = CancelRect();
     const bool cancelFocused = g_window.focus == kCancelFocus;
@@ -460,7 +488,7 @@ inline void RunWindow() {
     HDC screen = GetDC(nullptr);
     g_window.dpi = screen != nullptr ? GetDeviceCaps(screen, LOGPIXELSX) : 96;
     if (screen != nullptr) ReleaseDC(nullptr, screen);
-    for (int k = 0; k < kSlotCount; ++k) g_window.status[k] = DescribeSlot(fs::path(g_shared.saveRoot) / (L"slot_" + std::to_wstring(k + 1)));
+    for (int k = 0; k < kSlotCount; ++k) g_window.status[k] = DescribeSlot(fs::path(g_shared.saveRoot) / (L"slot_" + std::to_wstring(k + 1)), g_window.cleared[k]);
 
     static bool registered = false;
     if (!registered) {

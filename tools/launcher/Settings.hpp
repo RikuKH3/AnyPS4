@@ -10,7 +10,7 @@ constexpr int kSaveSlotCount = 5;
 struct Settings {
     std::wstring gameDirectory = L"";
     std::wstring installDirectory = L"CUSA02799";
-    std::wstring executable = L"CUSA02799\\witch.exe";
+    std::wstring executable = installDirectory + L"\\witch.exe";
     std::wstring repoRoot;
     std::wstring buildDirectory;
     std::wstring shadps4Checkout;
